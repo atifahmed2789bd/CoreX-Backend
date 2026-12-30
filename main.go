@@ -1,10 +1,13 @@
+
 package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"log"
 	"net/http"
-	"os"
+	"strings"
 
 	"corex-backend/config"
 	"corex-backend/supabase"
@@ -36,15 +39,37 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 
 func googleLoginHandler(client *supabase.Client) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(
+			r.Header.Get("Content-Type"),
+			"application/json",
+		) {
+			writeJSON(w, http.StatusUnsupportedMediaType,
+				ErrorResponse{Error: "Content-Type must be application/json"})
+			return
+		}
+
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		defer r.Body.Close()
 
 		var request supabase.GoogleLoginRequest
+		decoder := json.NewDecoder(r.Body)
 
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{
-				Error: "Invalid request body",
-			})
+		if err := decoder.Decode(&request); err != nil {
+			writeJSON(w, http.StatusBadRequest,
+				ErrorResponse{Error: "Invalid request body"})
+			return
+		}
+
+		var extra interface{}
+		if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest,
+				ErrorResponse{Error: "Only one JSON object is allowed"})
+			return
+		}
+
+		if strings.TrimSpace(request.IDToken) == "" {
+			writeJSON(w, http.StatusBadRequest,
+				ErrorResponse{Error: "Google ID token is required"})
 			return
 		}
 
@@ -55,9 +80,8 @@ func googleLoginHandler(client *supabase.Client) http.HandlerFunc {
 
 		if err != nil {
 			log.Println("Google authentication failed:", err)
-			writeJSON(w, http.StatusUnauthorized, ErrorResponse{
-				Error: "Google authentication failed",
-			})
+			writeJSON(w, http.StatusUnauthorized,
+				ErrorResponse{Error: "Google authentication failed"})
 			return
 		}
 
@@ -84,19 +108,19 @@ func main() {
 	mux.HandleFunc("GET /health", healthHandler)
 	mux.HandleFunc("POST /auth/google", googleLoginHandler(client))
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = cfg.Port
-	}
-
 	server := &http.Server{
-		Addr:    ":" + port,
-		Handler: mux,
+		Addr:              ":" + cfg.Port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * 1e9,
+		ReadTimeout:       15 * 1e9,
+		WriteTimeout:      30 * 1e9,
+		IdleTimeout:       60 * 1e9,
 	}
 
-	log.Println("CoreX Backend starting on port", port)
+	log.Println("CoreX Backend starting on port", cfg.Port)
 
-	if err := server.ListenAndServe(); err != nil {
+	if err := server.ListenAndServe(); err != nil &&
+		err != http.ErrServerClosed {
 		log.Fatal("Server error:", err)
 	}
 }
