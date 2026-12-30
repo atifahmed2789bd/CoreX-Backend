@@ -1,0 +1,20 @@
+# Render free web service for the CoreX AI backend.
+# Manual setup is in README.md (Root Directory: AI).
+services:
+  - type: web
+    name: corexai
+    runtime: go
+    plan: free
+    rootDir: AI
+    buildCommand: go build -o corex-ai .
+    startCommand: ./corex-ai
+    healthCheckPath: /api/health
+    envVars:
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: FIREBASE_PROJECT_ID
+        value: aaa-corexai
+      - key: REQUIRE_AUTH
+        value: "true"

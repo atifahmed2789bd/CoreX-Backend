@@ -1,0 +1,4 @@
+/corex-ai
+/data/
+.env
+*.log
