@@ -1,0 +1,22 @@
+# CoreX AI backend on Cloudflare Workers (free).
+# Deploy from dash.cloudflare.com: Workers & Pages > Create >
+# Connect to Git > CoreX-Backend repository, Root directory: AI,
+# Build command: (empty), Deploy command: npx wrangler deploy
+# Then add the secret GROQ_API_KEY in Settings > Variables and Secrets.
+name = "corex-backend"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
+FIREBASE_PROJECT_ID = "aaa-corexai"
+REQUIRE_AUTH = "true"
+CONTEXT_TOKEN_BUDGET = "100000"
+MAX_TOKENS = "0"
+MEMORY_SUMMARY_EVERY = "40"
+
+# Unlimited memory store. No id on purpose: Cloudflare creates
+# the KV namespace automatically on the first deploy.
+[[kv_namespaces]]
+binding = "COREX_MEMORY"

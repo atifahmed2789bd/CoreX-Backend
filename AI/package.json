@@ -1,0 +1,1 @@
+{"description":"CoreX AI backend on Cloudflare Workers","devDependencies":{"wrangler":"^4.0.0"},"name":"corex-ai-backend","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev"},"version":"1.0.0"}

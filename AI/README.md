@@ -1,14 +1,18 @@
 # CoreX AI Backend (AI folder)
 
-সম্পূর্ণ AI backend এই একটা **AI** ফোল্ডারের ভিতরেই আছে। Go ভাষায় লেখা,
-কোনো বাইরের library লাগে না।
+সম্পূর্ণ AI backend এই একটা **AI** ফোল্ডারের ভিতরেই আছে।
+**Cloudflare (dash.cloudflare.com) দিয়ে deploy করার জন্য `worker.js` +
+`wrangler.toml` আছে** — এটাই প্রধান পথ। একই backend Go ভাষাতেও আছে
+(`ai_ans.go` সহ), নিজের সার্ভার/Render-এ চালাতে চাইলে।
 
 ## ফাইলগুলো
 
 | ফাইল | কাজ |
 |---|---|
 | `ai_ans.go` | **AI-এর আচরণ** — ব্যক্তিত্ব, ভাষা, chatbot/assistant/agent মোড, permission নিয়ম, memory নিয়ম, ফোনে কাজ করার action। আচরণ বদলাতে এই ফাইলের লেখা বদলালেই হবে |
-| `main.go` | সার্ভার আর সব route (`/api/chat`, `/api/transcribe`, `/api/memory`, `/api/history`, `/api/health`) |
+| `worker.js` | **Cloudflare Worker** — সব route (`/api/chat`, `/api/transcribe`, `/api/memory`, `/api/history`, `/api/health`), KV memory |
+| `wrangler.toml` | Cloudflare সেটিংস (Worker নাম `corex-backend`, KV binding) |
+| `main.go` | Go সার্ভার আর সব route |
 | `memory.go` | **Unlimited memory** — সব মেসেজ চিরদিন রাখা হয়, পুরোনো কথা summary হয়ে প্রতিটা উত্তরে সাথে যায় |
 | `store_firestore.go` | Memory তোমার Google অ্যাকাউন্টে (Firestore) সেভ হয় |
 | `groq.go` | Groq chat + Whisper ভয়েস বিশ্লেষণ। Backend থেকে কোনো token cap নেই |
@@ -26,29 +30,34 @@
   সেটা কোনো backend দিয়েই সরানো যায় না। সীমা শেষ হলে app-এ English
   error দেখাবে, কিছুক্ষণ পরে আবার চলবে।
 
-## Deploy (Render free)
+## Deploy (Cloudflare — dash.cloudflare.com)
 
-Go backend Cloudflare Workers-এ চলে না, তাই এটা **Render**-এর free
-web service-এ চলবে।
+1. [dash.cloudflare.com](https://dash.cloudflare.com) → **Workers & Pages**
+   → **Create** → **Connect to Git** (বা Import a repository)।
+2. GitHub connect করে **`CoreX-Backend`** repository select করো।
+   Cloudflare-এর GitHub app-কে এই repository-তে access দাও।
+3. সেটিংস ঠিক এইভাবে দাও:
+   - **Project/Worker name:** `corex-backend`
+   - **Production branch:** `main`
+   - **Root directory:** `AI`
+   - **Build command:** খালি রাখো
+   - **Deploy command:** `npx wrangler deploy`
+4. **Save and Deploy** চাপ দাও। প্রথম deploy-এ memory-র KV
+   namespace নিজে নিজে তৈরি হয়ে যাবে, আলাদা কিছু করতে হবে না।
+5. Deploy হয়ে গেলে Worker-টা খোলো → **Settings → Variables and
+   Secrets** → **Add** → নাম `GROQ_API_KEY`, মান তোমার Groq API key,
+   **Secret** হিসেবে সেভ করো। তারপর আবার **Deploy** দাও
+   (বা Deployments থেকে Retry)।
+6. ঠিকানা হবে এমন: `https://corex-backend.atifahmed2789.workers.dev`
+   ব্রাউজারে খুললে "Backend is running on Cloudflare" দেখাবে,
+   `/api/health` খুললে `keyConfigured: true` দেখা উচিত।
 
-1. [render.com](https://render.com) → **New → Web Service** → এই
-   GitHub repository (`CorexAI`) select করো।
-2. সেটিংস:
-   - **Root Directory:** `AI`
-   - **Runtime:** Go
-   - **Build Command:** `go build -o corex-ai .`
-   - **Start Command:** `./corex-ai`
-   - **Instance Type:** Free
-3. **Environment**-এ যোগ করো:
-   - `GROQ_API_KEY` = তোমার Groq API key (শুধু এখানেই, GitHub-এ নয়)
-   - চাইলে `GROQ_MODEL` (default `openai/gpt-oss-120b`),
-     `GROQ_VISION_MODEL` (ছবি দেখতে পারে এমন মডেল)
-4. **Deploy** দাও। হয়ে গেলে ঠিকানা পাবে, যেমন
-   `https://corexai.onrender.com` — ব্রাউজারে খুললে "Backend is
-   running" দেখাবে। `/api/health` খুললে সব সেটিংস দেখা যাবে।
+এরপর থেকে GitHub-এ push দিলেই Cloudflare নিজে নিজে নতুন version
+deploy করে দেবে।
 
-> Render free service কিছুক্ষণ ব্যবহার না হলে ঘুমিয়ে যায়, প্রথম
-> উত্তরটা আসতে একটু সময় লাগতে পারে। এটা free tier-এর নিয়ম।
+> Render-এ চালাতে চাইলে Go version-টা আছে: Root Directory `AI`,
+> Build `go build -o corex-ai .`, Start `./corex-ai`, Environment-এ
+> `GROQ_API_KEY`।
 
 ## App-এর সাথে যোগ করা
 
@@ -57,7 +66,7 @@ App-এর `app/chat-receiver.josn`-এ:
 ```json
 {
   "api": { "key": "", "model": "openai/gpt-oss-120b" },
-  "backend": { "url": "https://corexai.onrender.com" }
+  "backend": { "url": "https://corex-backend.atifahmed2789.workers.dev" }
 }
 ```
 
@@ -65,9 +74,10 @@ App-এর `app/chat-receiver.josn`-এ:
 করতে পারবে না। তারপর app আবার build করো। Chat, memory আর ভয়েস
 বিশ্লেষণ — সব backend দিয়ে চলবে।
 
-## Firestore memory চালু করা (একবার)
+## Firestore memory (শুধু Go version-এর জন্য)
 
-Memory Google অ্যাকাউন্টে সেভ হতে Firestore rules-এ নিজের ডাটায়
+Cloudflare version-এ memory KV-তে সেভ হয়, Firestore লাগে না।
+Go version চালালে memory Google অ্যাকাউন্টে সেভ হতে Firestore rules-এ নিজের ডাটায়
 অনুমতি লাগবে। Firebase console → Firestore Database → Rules-এ
 এইটুকু থাকলেই হবে (আগের rules-এর ভিতরে মিলিয়ে বসাও):
 
