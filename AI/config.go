@@ -34,13 +34,13 @@ func loadConfig() Config {
 		FirebaseProjectID:  envOr("FIREBASE_PROJECT_ID", "aaa-corexai"),
 		RequireAuth:        envBool("REQUIRE_AUTH", true),
 		DataDir:            envOr("DATA_DIR", "./data"),
-		ContextTokenBudget: min(envInt("CONTEXT_TOKEN_BUDGET", 100000), 4500), // Groq free tier: 8,000 tokens/minute
+		ContextTokenBudget: min(envInt("CONTEXT_TOKEN_BUDGET", 100000), 3000), // Groq free tier: 8,000 tokens/minute
 		MaxTokens:          envInt("MAX_TOKENS", 0),
 		Temperature:        envFloat("TEMPERATURE", 0.7),
 		SummaryEvery:       envInt("MEMORY_SUMMARY_EVERY", 40),
 	}
 	if cfg.MaxTokens <= 0 {
-		cfg.MaxTokens = 2500 // fits Groq free tier 8,000 tokens/minute
+		cfg.MaxTokens = 1800 // fits Groq free tier 8,000 tokens/minute
 	}
 	if cfg.GroqVisionModel == "" {
 		cfg.GroqVisionModel = cfg.GroqModel

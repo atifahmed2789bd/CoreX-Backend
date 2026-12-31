@@ -122,8 +122,8 @@ function cfg(env) {
     whisperModel: env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo",
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
-    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10) || 100000, 4500),
-    maxTokens: parseInt(env.MAX_TOKENS || "0", 10) || 2500,
+    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10) || 100000, 3000),
+    maxTokens: parseInt(env.MAX_TOKENS || "0", 10) || 1800,
     temperature: parseFloat(env.TEMPERATURE || "0.7"),
     summaryEvery: parseInt(env.MEMORY_SUMMARY_EVERY || "40", 10),
   };
@@ -267,7 +267,13 @@ function parseModelPlan(reply) {
   return { reply: reply.replace(m[0], "").trim(), plan };
 }
 
-const estimateTokens = (t) => Math.floor([...t].length / 3) + 1;
+const estimateTokens = (t) => {
+  /* Bengali/other scripts cost far more tokens per character than
+     English, so count them heavier or the request overshoots. */
+  let ascii = 0, other = 0;
+  for (const ch of t) (ch.codePointAt(0) < 128 ? ascii++ : other++);
+  return Math.floor(ascii / 4 + other * 1.2) + 1;
+};
 function buildContext(mem, appHistory, current, budget) {
   const seen = new Set(), merged = [];
   const add = (m) => {
@@ -321,6 +327,7 @@ async function groqChat(c, system, history, image, stream, onDelta) {
     temperature: c.temperature, stream: !!stream,
   };
   if (c.maxTokens > 0) payload.max_tokens = c.maxTokens;
+  if (/gpt-oss/.test(payload.model)) payload.reasoning_effort = "low";
   let res;
   try {
     res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -335,8 +342,8 @@ async function groqChat(c, system, history, image, stream, onDelta) {
     /* Groq free tier allows 8,000 tokens/minute: a request bigger
        than that is refused (413). Retry once with only the newest
        half of the history so the user still gets an answer. */
-    if (res.status === 413 && history.length > 2)
-      return groqChat(c, system, history.slice(-Math.ceil(history.length / 2)),
+    if (res.status === 413 && history.length > 1)
+      return groqChat(c, system, history.slice(-Math.max(1, Math.ceil(history.length / 2))),
         image, stream, onDelta);
     throw groqError(res.status, errBody);
   }
