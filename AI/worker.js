@@ -122,8 +122,8 @@ function cfg(env) {
     whisperModel: env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo",
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
-    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10) || 100000, 3000),
-    maxTokens: parseInt(env.MAX_TOKENS || "0", 10) || 1800,
+    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10) || 100000, 1800),
+    maxTokens: parseInt(env.MAX_TOKENS || "0", 10) || 1200,
     temperature: parseFloat(env.TEMPERATURE || "0.7"),
     summaryEvery: parseInt(env.MEMORY_SUMMARY_EVERY || "40", 10),
   };
@@ -226,7 +226,7 @@ function memoryBlock(mem) {
   const prefs = Object.entries(mem.preferences || {});
   if (prefs.length) parts.push("Preferences:\n" +
     prefs.map(([k, v]) => `- ${k}: ${v}`).join("\n"));
-  return parts.join("\n\n");
+  return parts.join("\n\n").slice(0, 900); // keep system prompt small for Groq free TPM
 }
 function addFacts(mem, facts) {
   const seen = new Set((mem.facts || []).map((f) => f.toLowerCase().trim()));
@@ -301,8 +301,8 @@ function groqError(status, body) {
     return [status, "The Groq API key on the server is wrong or expired. Check GROQ_API_KEY in the Worker settings."];
   if (status === 429)
     return [status, "The Groq free limit is reached, or too many requests are going right now. Please try again in a little while."];
-  if (status === 413)
-    return [status, "That message or photo is too large for the model. Please send a smaller one."];
+  if (status === 413 || /too large|tokens per minute/i.test(msg))
+    return [413, "That was too big for the free AI limit. Please wait a minute and try again."];
   return [status, msg ? "Groq error: " + msg : `Groq server error (${status}). Please try again.`];
 }
 function groqMessages(system, history, image) {
@@ -342,7 +342,7 @@ async function groqChat(c, system, history, image, stream, onDelta) {
     /* Groq free tier allows 8,000 tokens/minute: a request bigger
        than that is refused (413). Retry once with only the newest
        half of the history so the user still gets an answer. */
-    if (res.status === 413 && history.length > 1)
+    if ((res.status === 413 || /too large|tokens per minute/i.test(errBody)) && history.length > 1)
       return groqChat(c, system, history.slice(-Math.max(1, Math.ceil(history.length / 2))),
         image, stream, onDelta);
     throw groqError(res.status, errBody);
