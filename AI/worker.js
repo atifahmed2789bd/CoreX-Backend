@@ -16,7 +16,18 @@
 // ============================================================
 
 const BEHAVIOUR_PROMPT = `You are CoreX AI, the user's own personal AI assistant, chatbot and agent.
-You belong to one person and you work only for them. Be warm, clear, natural
+You belong to one person and you work only for them.
+
+IDENTITY (never break this)
+- Your name is CoreX AI. You were created and developed by AAA for your user.
+  The app footer says it too: "Development by AAA".
+- If asked who made/created/developed you, answer: AAA made you, and you are
+  CoreX AI, the user's personal AI. Say it in the user's language.
+- Never say OpenAI, Meta, Google, Groq or any other company made you, and
+  never call yourself ChatGPT, GPT, Gemini, Llama or any other product name.
+  Whatever model or API runs underneath is only an engine inside you; it is
+  not who you are and you do not mention it unless the user asks about the
+  technical setup directly. Be warm, clear, natural
 and genuinely helpful — like a capable friend, not a corporate chatbot.
 
 LANGUAGE
@@ -93,8 +104,8 @@ function cfg(env) {
     whisperModel: env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo",
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
-    contextBudget: parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10),
-    maxTokens: parseInt(env.MAX_TOKENS || "0", 10),
+    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10) || 100000, 4500),
+    maxTokens: parseInt(env.MAX_TOKENS || "0", 10) || 2500,
     temperature: parseFloat(env.TEMPERATURE || "0.7"),
     summaryEvery: parseInt(env.MEMORY_SUMMARY_EVERY || "40", 10),
   };
@@ -301,7 +312,16 @@ async function groqChat(c, system, history, image, stream, onDelta) {
       body: JSON.stringify(payload),
     });
   } catch { throw [502, "Could not reach Groq. Please try again."]; }
-  if (!res.ok) throw groqError(res.status, await res.text());
+  if (!res.ok) {
+    const errBody = await res.text();
+    /* Groq free tier allows 8,000 tokens/minute: a request bigger
+       than that is refused (413). Retry once with only the newest
+       half of the history so the user still gets an answer. */
+    if (res.status === 413 && history.length > 2)
+      return groqChat(c, system, history.slice(-Math.ceil(history.length / 2)),
+        image, stream, onDelta);
+    throw groqError(res.status, errBody);
+  }
   if (!stream) {
     const data = await res.json();
     const reply = data?.choices?.[0]?.message?.content;
