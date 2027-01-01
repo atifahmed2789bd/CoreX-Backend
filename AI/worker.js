@@ -567,27 +567,53 @@ function langCodeOf(reported) {
   return r;
 }
 // Romanized Bengali misreported as English, e.g. "Tumih ke,
-// tumanam ke". Needs 2+ Bengali tokens and more of them than
-// common English words, so real English never triggers this.
-const ROMAN_BN = new Set(("ami tumi tumih tui apni amar tomar tumanam " +
-  "apnar ki ke kemon acho achen bhalo valo dhonnobad ekhon kokhon " +
-  "kothay keno kivabe koro korbe korbo bolo bolen dao nao jao aso " +
-  "chai hobe hae ekta theke jonno sathe khub " +
-  "onek ajke kalke ekhane sekhane naam nam").split(" "));
+// tumanam ke" or "Aja Tumiki Bangla Paro" (আচ্ছা তুমি কি বাংলা
+// পারো). Whisper merges/misspells tokens, so matching is fuzzy:
+// strong tokens alone trigger, weak tokens need company, and
+// merged words are caught by substring stems (tumiki -> tumi+ki).
+// Real English is guarded by a common-word check.
+const BN_STRONG = new Set(("bangla banglai tumi tumih tumiki kemon " +
+  "kamn dhonnobad dhannabad accha acha aja acho ascho apni apnar " +
+  "tomar tomake amake kivabe kothay dhonnobad shuno bolo").split(" "));
+const BN_WEAK = new Set(("ami tui amar tumanam ki ke achen bhalo valo " +
+  "ekhon kokhon keno koro kore korbe korbo bolen dao nao jao aso " +
+  "chai lagbe hobe haba hae hya ha na thik ache ase chilo holo " +
+  "paro pari pare jabe ekta theke jonno sathe khub onek ajke " +
+  "kalke ekhane sekhane naam nam janina bujhlam dekho suno").split(" "));
+const BN_STEMS = ["tumi", "tomar", "tomake", "amake", "kemon",
+  "bangla", "dhonnobad", "kivabe", "kothay", "accha", "apnar"];
 const COMMON_EN = new Set(("the is are was were what who whom whose " +
   "your yours you i me my mine please tell say open close send " +
   "this that with for and how when where why can could will would " +
-  "do does did have has name").split(" "));
+  "do does did have has name today tomorrow now home go going " +
+  "want need like love thank thanks hello hi yes no not in on at " +
+  "to of a an it its he she they we facebook youtube google " +
+  "call message photo picture good morning night").split(" "));
+function bnScore(words) {
+  let strong = 0, weak = 0, en = 0;
+  for (const w of words) {
+    if (BN_STRONG.has(w)) strong++;
+    else if (BN_WEAK.has(w)) weak++;
+    else if (w.length >= 5 && BN_STEMS.some(s => w.includes(s))) strong++;
+    else if (COMMON_EN.has(w)) en++;
+  }
+  return { strong, weak, en };
+}
 function looksRomanBengali(text) {
   const words = (text || "").toLowerCase().replace(/[^a-z\s]/g, " ")
     .split(/\s+/).filter(Boolean);
   if (!words.length) return false;
-  let bn = 0, en = 0;
-  for (const w of words) {
-    if (ROMAN_BN.has(w)) bn++;
-    else if (COMMON_EN.has(w)) en++;
-  }
-  return bn >= 2 && bn > en;
+  const { strong, weak, en } = bnScore(words);
+  const bn = strong * 2 + weak;
+  if (en >= 2 && en >= bn) return false; // clearly English
+  if (strong >= 1 && bn > en) return true;
+  if (weak >= 2 && bn > en) return true;
+  // Unknown romanization: short Latin text with no common English
+  // word at all is unlikely to be English; a Bengali retry is
+  // only accepted if it actually returns Bengali script.
+  if (words.length >= 2 && words.length <= 10 && en === 0 &&
+      /^[a-z\s.,!?']+$/i.test(text.trim())) return true;
+  return false;
 }
 
 async function handleTranscribe(request, env, c) {
@@ -657,7 +683,8 @@ async function handleTranscribe(request, env, c) {
       if (retryLang && !model.includes("distil")) {
         const retry = await transcribeOnce(model, retryLang);
         if (retry.ok && retry.text &&
-            LANG_SCRIPTS[retryLang].re.test(retry.text))
+            LANG_SCRIPTS[retryLang].re.test(retry.text) &&
+            retry.text.length <= r.text.length * 4 + 40)
           return json(200, { text: retry.text, language: retryLang });
         if (!retry.ok && retry.fallback && !retry.auth) {
           lastErr = [retry.status, retry.message];
@@ -699,7 +726,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 4,
+          whisperModels: c.whisperModels, voiceTranscribe: 5,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
