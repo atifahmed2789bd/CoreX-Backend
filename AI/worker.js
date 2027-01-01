@@ -640,14 +640,16 @@ async function correctBengali(env, c, text, altText) {
   if (!text || !LANG_SCRIPTS.bn.re.test(text)) return text;
   const alt = altText && altText !== text &&
     LANG_SCRIPTS.bn.re.test(altText) ? altText : null;
-  const system = "তুমি বাংলা বানান শোধরানোর কাজ করো। নিচের লেখাটা voice থেকে এসেছে, কিছু শব্দ ভুল শোনা, জোড়া লেগে যাওয়া বা ভেঙে যাওয়া হতে পারে। শুধু বানান ও ভুল শব্দ ঠিক করো, জোড়া শব্দ আলাদা করো, ভাঙা শব্দ জোড়া দাও, দরকারি যতিচিহ্ন বসাও। অর্থ, ভাষা, নাম বদলাবে না। অনুবাদ করবে না। নতুন কথা যোগ করবে না, কোনো কথা বাদ দেবে না। শুধু শোধরানো লেখাটাই দাও, ব্যাখ্যা নয়।\n" +
-    "সাধারণ অ্যাপের নাম বাংলায় এভাবে ওঠে: ফেসবুক, ইউটিউব, হোয়াটসঅ্যাপ, মেসেঞ্জার, টিকটক, ইনস্টাগ্রাম, গুগল, ক্রোম, বিকাশ, নগদ।\n" +
-    "সাধারণ কমান্ড: ওপেন করো, খোলো, বন্ধ করো, কল করো, মেসেজ পাঠাও, গান চালাও, ভিডিও দেখাও, ছবি তোলো, আবহাওয়া কেমন, কয়টা বাজে, রিমাইন্ডার দাও।\n" +
-    "উদাহরণ: \"আছা তুমা কে কে আনি এছে ফেস্ভুক টা ওপন করো তো\" -> \"আচ্ছা তুমি কে, ফেসবুকটা ওপেন করো তো\"\n" +
-    "উদাহরণ: \"ইউটিউব খলো গান চালও\" -> \"ইউটিউব খোলো, গান চালাও\"\n" +
-    "উদাহরণ: \"হোয়াটস এপে মেসেজ পাঠাওতো\" -> \"হোয়াটসঅ্যাপে মেসেজ পাঠাও তো\"" +
-    (alt ? "\nদুটো লেখা দেওয়া হবে — একই কথার দুইবার শোনা রূপ। যেখানে যেটা ঠিক শোনা হয়েছে সেটা নিয়ে একটা শোধরানো লেখা দাও।" : "");
-  const userText = alt ? `১: ${text}\n২: ${alt}` : text;
+  // Instructions in English; the Bengali words below are examples
+  // only, so the model still learns the correct Bengali spellings.
+  const system = "You correct Bengali spelling. The text below came from voice transcription; some words may be misheard, merged together, or split apart. Fix only spelling and wrong words, separate merged words, join split words, and add needed punctuation. Do not change the meaning, language, or names. Do not translate. Do not add new words or drop any words. Output only the corrected text, no explanation.\n" +
+    "Common app names in Bengali: ফেসবুক, ইউটিউব, হোয়াটসঅ্যাপ, মেসেঞ্জার, টিকটক, ইনস্টাগ্রাম, গুগল, ক্রোম, বিকাশ, নগদ।\n" +
+    "Common commands: ওপেন করো, খোলো, বন্ধ করো, কল করো, মেসেজ পাঠাও, গান চালাও, ভিডিও দেখাও, ছবি তোলো, আবহাওয়া কেমন, কয়টা বাজে, রিমাইন্ডার দাও।\n" +
+    "Example: \"আছা তুমা কে কে আনি এছে ফেস্ভুক টা ওপন করো তো\" -> \"আচ্ছা তুমি কে, ফেসবুকটা ওপেন করো তো\"\n" +
+    "Example: \"ইউটিউব খলো গান চালও\" -> \"ইউটিউব খোলো, গান চালাও\"\n" +
+    "Example: \"হোয়াটস এপে মেসেজ পাঠাওতো\" -> \"হোয়াটসঅ্যাপে মেসেজ পাঠাও তো\"" +
+    (alt ? "\nTwo texts will be given: two hearings of the same speech. Merge the correctly heard parts into one corrected text." : "");
+  const userText = alt ? `1: ${text}\n2: ${alt}` : text;
   const refLen = Math.max(text.length, alt ? alt.length : 0);
   try {
     const raw = await groqChat({ ...c, temperature: 0 }, system,
