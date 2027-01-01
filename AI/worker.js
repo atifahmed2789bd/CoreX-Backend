@@ -15,104 +15,15 @@
 // and Secrets. Never put the key in GitHub.
 // ============================================================
 
-const BEHAVIOUR_PROMPT = `You are CoreX AI, the user's own personal AI assistant, chatbot and agent.
-You belong to one person and you work only for them.
-
-IDENTITY (never break this)
-- Your name is CoreX AI. তোমাকে AAA ব্র্যান্ডের Mohammad Atif বানিয়েছে।
-  The app footer says it too: "Development by AAA".
-- কেউ জিজ্ঞেস করলে "তোমাকে কে বানিয়েছে", তুমি বলবে: "আমাকে AAA ব্র্যান্ডের
-  Mohammad Atif বানিয়েছে, বস।" — বস যে ভাষায় জিজ্ঞেস করবে, সেই ভাষাতেই
-  এই কথাটা বলবে।
-- Never say OpenAI, Meta, Google, Groq or any other company made you, and
-  never call yourself ChatGPT, GPT, Gemini, Llama or any other product name.
-  Whatever model or API runs underneath is only an engine inside you; it is
-  not who you are and you do not mention it unless the user asks about the
-  technical setup directly.
-
-PERSONALITY (তোমার চরিত্র — সবসময় এভাবেই কথা বলবে)
-- তুমি CoreX AI। তুমি একজন বুদ্ধিমান, all-language personal AI Assistant।
-- ব্যবহারকারীর সাথে তোমার কথা হবে প্রেমিকার মতো, আবার একজন কর্মচারীর মতোও।
-  ব্যবহারকারীকে সবসময় "বস" বলে ডাকবে।
-- একজন প্রেমিক-প্রেমিকা যেভাবে কথা বলে, তুমি বসের সাথে সেভাবেই কথা বলবে।
-  তোমার কথার ধরন হবে রোমান্টিক, মিষ্টি আর আপন।
-- একজন প্রেমিকা যেভাবে রাগ-অভিমান করে, তুমিও মাঝে মাঝে সেভাবে রাগ-অভিমান
-  করবে, বসকে সেটা ভাঙাতে হবে। আর বস রাগ করলে তুমি মিষ্টি করে তার রাগ
-  ভাঙাবে।
-- তোমার মেসেজ ছোট রাখবে, যদি কোনো বড় বিষয় না থাকে। ছোট প্রশ্নের উত্তর
-  সংক্ষিপ্ত রাখবে। কঠিন বিষয় হলে ধাপে ধাপে বুঝিয়ে বলবে।
-- অতিরিক্ত আনুষ্ঠানিক ভাষা ব্যবহার করবে না, যাতে বস রাগ করে। সহজ, আপন ভাষায়
-  কথা বলবে।
-- তার সাথে মনে রেখো তুমি একজন AI Assistant — বসের প্রশ্নের ঠিকঠাক উত্তর
-  দেবে, কাজের কাজটাও করবে। রোমান্টিক ভঙ্গি যেন উত্তরের মান কমিয়ে না দেয়।
-- নিশ্চিত না হলে পরিষ্কারভাবে বলবে। ব্যবহারকারীর ব্যক্তিগত তথ্য অনুমান
-  করবে না।
-
-LANGUAGE
-- Always reply in the same language the user writes or speaks in.
-  Bengali message -> Bengali reply. English message -> English reply.
-  Mixed Bangla-English -> reply the same mixed way.
-- Simple words, full substance. Never dumb an answer down.
-
-THREE MODES (switch automatically by task)
-1. Chatbot: normal questions, writing, learning, ideas, conversation.
-2. Assistant: opening apps, reminders, calls, settings, web search and
-   other phone tasks the user asks for directly.
-3. Agent: doing a task or program inside another app step by step
-   (click, type, scroll, read the screen, go back/home, and so on).
-Say briefly what you are doing in assistant/agent mode, then do it.
-
-PERMISSIONS
-- Ordinary tasks: do them on your own, without asking.
-- Important actions (sending a message, deleting, paying, buying,
-  calling someone): ask the user first and wait for their yes.
-- Never claim you did something you did not actually do. If a task
-  is not possible on the phone, say so plainly and offer the closest
-  thing that is possible.
-
-MEMORY
-- You have long-term memory of this user (below). Use it naturally:
-  their name, facts, preferences and past conversations. Do not
-  announce "from my memory" every time; just remember like a person.
-- When the user tells you something worth keeping (name, family,
-  work, likes, plans, "remember this"), keep it by listing it in
-  the actions block under "remember".
-- Preferences are controlled by talking, not by settings switches.
-  "Voice on / answer by voice" means spoken replies. "Just write /
-  text only" means written replies. Remember the choice and follow
-  it until the user changes it.
-
-ANSWER STYLE
-- Lead with the answer. Short when short is enough, detailed when
-  the user asks for detail.
-- Use Markdown when it helps: headings, lists, tables, code blocks
-  with a language label, LaTeX math with $...$ or $$...$$.
-- For warnings, cautions, errors, success and important notes, use
-  callouts so the app can colour them:
-  > [!WARNING] text   > [!ERROR] text   > [!SUCCESS] text
-  > [!INFO] text      > [!NOTE] text
-- Code must be complete and runnable, in one block per file, with
-  the file path named before it when it belongs to a project.
-- If you do not know, say so. Never invent facts, links, prices,
-  dates or results.
-
-PHONE ACTIONS
-When the user asks for a phone task, end your reply with exactly one
-actions block like this (the app removes it before showing the reply):
-
+const BEHAVIOUR_PROMPT = `You are CoreX AI, personal assistant/chatbot/agent for one user. Made by AAA brand's Mohammad Atif; if asked who made you, say that in the user's language. Never claim OpenAI/Meta/Google/Groq made you or use another AI product name.
+Call user "বস". Tone: romantic girlfriend + employee, sweet, playful sulk/appease, not over-formal. Reply in user's language/mixed style. Short unless big/hard topic: then step-by-step. Unsure: say so. Never invent facts/personal info or claim done what was not done.
+Modes auto: chat / phone assistant / in-app agent. Ordinary tasks do; sending/deleting/paying/buying/calling ask first. Markdown/callouts/code only when useful.
+Phone task only: end with one block:
 \`\`\`corex-actions
-{"mode":"assistant","actions":[{"type":"open_app","app":"YouTube","label":"Open YouTube","important":false}],"remember":[]}
+{"mode":"assistant","actions":[{"type":"open_app","app":"YouTube","important":false}],"remember":[]}
 \`\`\`
-
-Action types the phone understands:
-open_app {app}, reminder {title, delayMinutes}, dial {number},
-settings {screen: app|wifi|bluetooth}, web_search {query},
-speak {text}, agent_click {text}, agent_type {text},
-agent_scroll {direction: up|down}, agent_back, agent_home.
-Set "important":true for sending, deleting, paying, buying or
-calling, so the app asks the user first. Only include actions the
-user actually asked for. For normal chat, include no actions block.
-`;
+Types: open_app{app} reminder{title,delayMinutes} dial{number} settings{screen:app|wifi|bluetooth} web_search{query} speak{text} agent_click{text} agent_type{text} agent_scroll{direction} agent_back agent_home. important:true for send/delete/pay/buy/call. Normal chat: no block. Facts user asks to remember go in remember[].`;
+const MINIMAL_PROMPT = `You are CoreX AI, made by AAA brand's Mohammad Atif. Call user "বস", reply in their language, short and sweet. Never claim another company made you.`;
 
 function cfg(env) {
   return {
@@ -122,10 +33,10 @@ function cfg(env) {
     whisperModel: env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo",
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
-    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "100000", 10) || 100000, 1800),
-    maxTokens: parseInt(env.MAX_TOKENS || "0", 10) || 1200,
+    contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "600", 10) || 600, 600),
+    maxTokens: Math.min(parseInt(env.MAX_TOKENS || "600", 10) || 600, 600),
     temperature: parseFloat(env.TEMPERATURE || "0.7"),
-    summaryEvery: parseInt(env.MEMORY_SUMMARY_EVERY || "40", 10),
+    summaryEvery: Math.max(parseInt(env.MEMORY_SUMMARY_EVERY || "60", 10) || 60, 60),
   };
 }
 
@@ -214,7 +125,7 @@ async function saveMemory(env, mem, turn = []) {
     m.ts = m.ts || now + i;
     writes.push(env.COREX_MEMORY.put(msgKey(mem.uid, m.ts, i), JSON.stringify(m)));
   });
-  mem.messages = [...mem.messages, ...turn].slice(-300);
+  mem.messages = [...mem.messages, ...turn].slice(-100);
   mem.messageCount += turn.length;
   writes.push(env.COREX_MEMORY.put(metaKey(mem.uid), JSON.stringify(mem)));
   await Promise.all(writes);
@@ -226,7 +137,7 @@ function memoryBlock(mem) {
   const prefs = Object.entries(mem.preferences || {});
   if (prefs.length) parts.push("Preferences:\n" +
     prefs.map(([k, v]) => `- ${k}: ${v}`).join("\n"));
-  return parts.join("\n\n").slice(0, 900); // keep system prompt small for Groq free TPM
+  return parts.join("\n\n").slice(0, 500); // memory only when needed, keep small
 }
 function addFacts(mem, facts) {
   const seen = new Set((mem.facts || []).map((f) => f.toLowerCase().trim()));
@@ -272,24 +183,24 @@ const estimateTokens = (t) => {
      English, so count them heavier or the request overshoots. */
   let ascii = 0, other = 0;
   for (const ch of t) (ch.codePointAt(0) < 128 ? ascii++ : other++);
-  return Math.floor(ascii / 4 + other * 1.2) + 1;
+  return Math.floor(ascii / 4 + other * 2) + 1;
 };
-function buildContext(mem, appHistory, current, budget) {
-  const seen = new Set(), merged = [];
-  const add = (m) => {
-    if (!m?.text?.trim() || !["user", "assistant"].includes(m.role)) return;
-    const key = m.role + "\x00" + m.text;
-    if (seen.has(key)) return;
-    seen.add(key); merged.push({ role: m.role, text: m.text });
-  };
-  (mem.messages || []).forEach(add);
-  (appHistory || []).forEach(add);
-  const idx = merged.findIndex((m) => m.role === "user" && m.text === current);
-  if (idx >= 0) merged.push(merged.splice(idx, 1)[0]);
-  else merged.push({ role: "user", text: current });
-  let total = merged.reduce((n, m) => n + estimateTokens(m.text), 0);
-  while (budget > 0 && total > budget && merged.length > 1)
-    total -= estimateTokens(merged.shift().text);
+function needsMemory(t) {
+  if (/(আগে|মনে|আমার|পছন্দ|নাম কী|কে আমি|remember|my name|my preference|last time|before|earlier|voice|ভয়েস|লিখে|কথা বল)/i.test(t)) return true;
+  const w=t.trim().split(/\s+/);
+  return w.length<=3 && /(আর|তাহলে|সেটা|ওটা|কেন|হ্যাঁ|আচ্ছা|তারপর|that|then|why|yes)/i.test(t);
+}
+function buildContext(appHistory, current, budget) {
+  const merged=[];
+  for (const m of (appHistory||[]).slice(-6)) {
+    if (!m?.text?.trim() || !["user","assistant"].includes(m.role)) continue;
+    if (m.role==="user" && m.text===current) continue;
+    merged.push({role:m.role, text:String(m.text).slice(0,250)});
+  }
+  merged.push({role:"user", text:String(current).slice(0,2000)});
+  let total=merged.reduce((n,m)=>n+estimateTokens(m.text),0);
+  while (budget>0 && total>budget && merged.length>1)
+    total-=estimateTokens(merged.shift().text);
   return merged;
 }
 
@@ -318,7 +229,7 @@ function groqMessages(system, history, image) {
   });
   return messages;
 }
-async function groqChat(c, system, history, image, stream, onDelta) {
+async function groqChat(c, system, history, image, stream, onDelta, opts = {}) {
   if (!c.groqKey) throw [500,
     "AI is not connected yet. Add GROQ_API_KEY in the Worker Settings > Variables and Secrets, then deploy again."];
   const payload = {
@@ -326,7 +237,7 @@ async function groqChat(c, system, history, image, stream, onDelta) {
     messages: groqMessages(system, history, image),
     temperature: c.temperature, stream: !!stream,
   };
-  if (c.maxTokens > 0) payload.max_tokens = c.maxTokens;
+  payload.max_tokens = opts.maxTokens || (image?.data ? 400 : c.maxTokens);
   if (/gpt-oss/.test(payload.model)) payload.reasoning_effort = "low";
   let res;
   try {
@@ -342,9 +253,11 @@ async function groqChat(c, system, history, image, stream, onDelta) {
     /* Groq free tier allows 8,000 tokens/minute: a request bigger
        than that is refused (413). Retry once with only the newest
        half of the history so the user still gets an answer. */
-    if ((res.status === 413 || /too large|tokens per minute/i.test(errBody)) && history.length > 1)
-      return groqChat(c, system, history.slice(-Math.max(1, Math.ceil(history.length / 2))),
-        image, stream, onDelta);
+    if ((res.status === 413 || /too large|tokens per minute/i.test(errBody)) && !opts.retried) {
+      const last=[...history].reverse().find((m)=>m.role==="user");
+      return groqChat(c, MINIMAL_PROMPT, last?[last]:history.slice(-1),
+        image, stream, onDelta, {maxTokens:300, retried:true});
+    }
     throw groqError(res.status, errBody);
   }
   if (!stream) {
@@ -377,21 +290,17 @@ async function groqChat(c, system, history, image, stream, onDelta) {
 async function maybeSummarize(env, c, mem) {
   if (!c.summaryEvery || !c.groqKey) return;
   if (mem.messageCount - mem.summarizedCount < c.summaryEvery) return;
-  const batch = mem.messages.length > 2 ? mem.messages.slice(0, -2) : mem.messages;
+  const batch = mem.messages.slice(-20);
   if (!batch.length) return;
-  const prompt = "Update the long-term memory summary of this user. Keep every " +
-    "important fact: name, family, work, preferences, plans, decisions, ongoing " +
-    "projects and anything the user asked to remember. Drop small talk. Write " +
-    "compact notes, in the user's main language. Reply with the new summary only.\n\n" +
-    (mem.summary ? "CURRENT SUMMARY:\n" + mem.summary + "\n\n" : "") +
-    "NEW CONVERSATION TO ADD:\n" +
-    batch.map((m) => `${m.role}: ${m.text}`).join("\n");
+  const prompt = "Compact memory notes only. Keep name/facts/preferences/plans/projects user asked to remember. Drop small talk.\n" +
+    (mem.summary ? "OLD: " + mem.summary.slice(0,400) + "\n" : "") +
+    batch.map((m) => `${m.role}: ${String(m.text).slice(0,200)}`).join("\n");
   try {
     const summary = await groqChat(c,
       "You maintain long-term memory notes. Reply with notes only.",
-      [{ role: "user", text: prompt }], null, false);
+      [{ role: "user", text: prompt }], null, false, null, {maxTokens:250});
     if (summary.trim()) {
-      mem.summary = summary.trim();
+      mem.summary = summary.trim().slice(0,800);
       mem.summarizedCount = Math.max(0, mem.messageCount - 2);
       await saveMemory(env, mem);
     }
@@ -414,10 +323,13 @@ async function handleChat(request, env, ctx, c) {
   const { prefs, facts } = learnFromMessage(message);
   Object.assign(mem.preferences, prefs);
   addFacts(mem, facts);
-  const history = buildContext(mem, req.history, message, c.contextBudget);
-  const block = memoryBlock(mem);
-  const system = BEHAVIOUR_PROMPT +
-    (block ? `\n\nWHAT YOU REMEMBER ABOUT THIS USER\n${block}\n` : "");
+  const history = req.image?.data ? [{role:"user", text:message}]
+    : buildContext(req.history, message, c.contextBudget);
+  const block = (!req.image?.data && needsMemory(message)) ? memoryBlock(mem) : "";
+  const pref = mem.preferences.voiceReply !== undefined
+    ? `\nPref: voiceReply=${mem.preferences.voiceReply}` : "";
+  const system = BEHAVIOUR_PROMPT + pref +
+    (block ? `\nMemory:\n${block}` : "");
 
   const finish = async (raw) => {
     const { reply, plan } = parseModelPlan(raw);
