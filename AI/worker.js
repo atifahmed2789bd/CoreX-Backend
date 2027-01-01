@@ -29,7 +29,9 @@ const TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b",
   "qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
 const VISION_MODELS = ["qwen/qwen3.8-27b",
   "meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-120b"];
-const WHISPER_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3",
+// whisper-large-v3 first: best multilingual/Bengali accuracy.
+// turbo is faster but weaker on Bengali; distil is English-only.
+const WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo",
   "distil-whisper-large-v3-en"]; // last one is English-only: final fallback
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
 function textChain(env) {
@@ -42,7 +44,11 @@ function visionChain(env) {
 function whisperChain(env) {
   if (env.GROQ_WHISPER_MODELS)
     return dedupe(String(env.GROQ_WHISPER_MODELS).split(","));
-  return dedupe([env.GROQ_WHISPER_MODEL, ...WHISPER_MODELS]);
+  // A GROQ_WHISPER_MODEL naming a chain model must not undo the
+  // accuracy order above (Cloudflare env still says turbo).
+  const first = env.GROQ_WHISPER_MODEL;
+  return first && !WHISPER_MODELS.includes(first.trim())
+    ? dedupe([first, ...WHISPER_MODELS]) : [...WHISPER_MODELS];
 }
 
 function cfg(env) {
@@ -512,42 +518,64 @@ async function handleTranscribe(request, env, c) {
   if (!file || typeof file === "string" || file.size === 0)
     return fail(400, "No voice recording was sent.");
   const ordered = await orderByCooldown(env, c.whisperModels);
-  let lastErr = null;
-  for (const model of ordered) {
+  const hasBengali = (t) => /[\u0980-\u09FF]/.test(t || "");
+  // One transcription attempt. forceLang=null keeps auto-detect
+  // (all languages); "bn" is used only for the Bengali retry below.
+  async function transcribeOnce(model, forceLang) {
     const out = new FormData();
     out.append("file", file, file.name || "voice.m4a");
     out.append("model", model);
     out.append("response_format", "verbose_json");
     out.append("temperature", "0");
-    // No forced language: auto-detect Bengali/English/mixed speech.
-    // The prompt only hints the likely languages for accuracy.
+    if (forceLang) out.append("language", forceLang);
+    // Prompt written in Bengali script biases the model to write
+    // Bengali speech in Bengali letters, not romanized English.
     if (!model.includes("distil"))
-      out.append("prompt", "বাংলা ও English মিশিয়ে কথা বলা হতে পারে। CoreX AI, বস।");
+      out.append("prompt",
+        "বস, আমি বাংলায় কথা বলছি। CoreX AI, ফেসবুক ওপেন করো, " +
+        "ইউটিউব ওপেন করো, মেসেজ পাঠাও, গান চালাও, ছবি তোলো, " +
+        "আজকের খবর কী, আমাকে সাহায্য করো।");
     let res;
     try {
       res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
         method: "POST",
         headers: { Authorization: `Bearer ${c.groqKey}` }, body: out });
     } catch {
-      lastErr = [502, "Could not reach Groq for voice analysis. Please try again."];
-      await markCooldown(env, model, 300_000);
-      continue;
+      return { ok: false, status: 502, fallback: true,
+        message: "Could not reach Groq for voice analysis. Please try again." };
     }
     if (res.ok) {
-      const data = await res.json();
-      const text = (data.text || "").trim();
-      if (!text) return fail(422,
-        "No speech was found in the recording. Please speak clearly and try again.");
-      return json(200, { text, language: data.language || "" });
+      const data = await res.json().catch(() => ({}));
+      return { ok: true, text: (data.text || "").trim(),
+        language: String(data.language || "").toLowerCase() };
     }
     const errBody = await res.text();
     const [status, message] = groqError(res.status, errBody);
-    if (res.status === 401 || res.status === 403) return fail(status, message);
-    const fallback = res.status === 429 || res.status === 413 ||
-      res.status >= 500 || isModelError(res.status, errBody);
-    if (!fallback) return fail(status, message);
-    lastErr = [status, message];
-    await markCooldown(env, model, res.status === 429 ? 3600_000 : 300_000);
+    const fallback = !(res.status === 401 || res.status === 403) &&
+      (res.status === 429 || res.status === 413 ||
+       res.status >= 500 || isModelError(res.status, errBody));
+    return { ok: false, status, message, fallback,
+      auth: res.status === 401 || res.status === 403 };
+  }
+  let lastErr = null;
+  for (const model of ordered) {
+    const r = await transcribeOnce(model, null);
+    if (r.ok) {
+      if (!r.text) return fail(422,
+        "No speech was found in the recording. Please speak clearly and try again.");
+      // Bengali speech detected but written without Bengali letters
+      // (romanized/wrong script): retry once forcing Bengali.
+      const bnDetected = r.language === "bn" || r.language === "bengali";
+      if (bnDetected && !hasBengali(r.text) && !model.includes("distil")) {
+        const retry = await transcribeOnce(model, "bn");
+        if (retry.ok && retry.text && hasBengali(retry.text))
+          return json(200, { text: retry.text, language: "bn" });
+      }
+      return json(200, { text: r.text, language: r.language });
+    }
+    if (r.auth || !r.fallback) return fail(r.status, r.message);
+    lastErr = [r.status, r.message];
+    await markCooldown(env, model, r.status === 429 ? 3600_000 : 300_000);
   }
   return fail(lastErr?.[0] || 502,
     lastErr?.[1] || "Voice analysis is unavailable right now. Please try again.");
@@ -575,7 +603,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 2,
+          whisperModels: c.whisperModels, voiceTranscribe: 3,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
