@@ -627,29 +627,41 @@ function looksRomanBengali(text) {
   return false;
 }
 
-// Bengali correction pass (v8): Whisper gets Bengali script right
-// but garbles words (ফেস্ভুক, ওপন). A fast text model fixes only
-// spelling/word errors. Any failure or suspicious output keeps
-// the raw transcription. Bengali path only; other languages get
-// no extra call.
-async function correctBengali(env, c, text) {
+// Bengali correction pass (v8, stronger in v9): Whisper gets
+// Bengali script right but garbles words (ফেস্ভুক, ওপন). A text
+// model fixes only spelling/word errors — gpt-oss-120b first
+// (best Bengali), smaller models as fallback. When Whisper
+// confidence was low, a second candidate transcription (turbo)
+// is passed in the same single call and the model merges the
+// best-heard parts. Any failure or suspicious output keeps the
+// raw transcription. Bengali path only; other languages get no
+// extra call.
+async function correctBengali(env, c, text, altText) {
   if (!text || !LANG_SCRIPTS.bn.re.test(text)) return text;
-  const system = "তুমি বাংলা বানান শোধরানোর কাজ করো। নিচের লেখাটা voice থেকে এসেছে, কিছু শব্দ ভুল শোনা হতে পারে। শুধু বানান ও ভুল শব্দ ঠিক করো। অর্থ, ভাষা, নাম বদলাবে না। অনুবাদ করবে না। নতুন কথা যোগ করবে না, কোনো কথা বাদ দেবে না। শুধু শোধরানো লেখাটাই দাও, ব্যাখ্যা নয়।\n" +
+  const alt = altText && altText !== text &&
+    LANG_SCRIPTS.bn.re.test(altText) ? altText : null;
+  const system = "তুমি বাংলা বানান শোধরানোর কাজ করো। নিচের লেখাটা voice থেকে এসেছে, কিছু শব্দ ভুল শোনা, জোড়া লেগে যাওয়া বা ভেঙে যাওয়া হতে পারে। শুধু বানান ও ভুল শব্দ ঠিক করো, জোড়া শব্দ আলাদা করো, ভাঙা শব্দ জোড়া দাও, দরকারি যতিচিহ্ন বসাও। অর্থ, ভাষা, নাম বদলাবে না। অনুবাদ করবে না। নতুন কথা যোগ করবে না, কোনো কথা বাদ দেবে না। শুধু শোধরানো লেখাটাই দাও, ব্যাখ্যা নয়।\n" +
+    "সাধারণ অ্যাপের নাম বাংলায় এভাবে ওঠে: ফেসবুক, ইউটিউব, হোয়াটসঅ্যাপ, মেসেঞ্জার, টিকটক, ইনস্টাগ্রাম, গুগল, ক্রোম, বিকাশ, নগদ।\n" +
+    "সাধারণ কমান্ড: ওপেন করো, খোলো, বন্ধ করো, কল করো, মেসেজ পাঠাও, গান চালাও, ভিডিও দেখাও, ছবি তোলো, আবহাওয়া কেমন, কয়টা বাজে, রিমাইন্ডার দাও।\n" +
     "উদাহরণ: \"আছা তুমা কে কে আনি এছে ফেস্ভুক টা ওপন করো তো\" -> \"আচ্ছা তুমি কে, ফেসবুকটা ওপেন করো তো\"\n" +
-    "উদাহরণ: \"ইউটিউব খলো গান চালও\" -> \"ইউটিউব খোলো, গান চালাও\"";
+    "উদাহরণ: \"ইউটিউব খলো গান চালও\" -> \"ইউটিউব খোলো, গান চালাও\"\n" +
+    "উদাহরণ: \"হোয়াটস এপে মেসেজ পাঠাওতো\" -> \"হোয়াটসঅ্যাপে মেসেজ পাঠাও তো\"" +
+    (alt ? "\nদুটো লেখা দেওয়া হবে — একই কথার দুইবার শোনা রূপ। যেখানে যেটা ঠিক শোনা হয়েছে সেটা নিয়ে একটা শোধরানো লেখা দাও।" : "");
+  const userText = alt ? `১: ${text}\n২: ${alt}` : text;
+  const refLen = Math.max(text.length, alt ? alt.length : 0);
   try {
     const raw = await groqChat({ ...c, temperature: 0 }, system,
-      [{ role: "user", text }], null, false, null,
-      { env, maxTokens: Math.min(600, Math.max(100, text.length * 2)),
-        chain: dedupe(["llama-3.1-8b-instant", "openai/gpt-oss-20b",
-          ...c.models]) });
+      [{ role: "user", text: userText }], null, false, null,
+      { env, maxTokens: Math.min(600, Math.max(100, refLen * 2)),
+        chain: dedupe(["openai/gpt-oss-120b", "openai/gpt-oss-20b",
+          "llama-3.1-8b-instant", ...c.models]) });
     const fixed = String(raw || "").trim()
       .replace(/^```[a-z]*\n?|```$/g, "")
       .replace(/^(শোধরানো লেখা|সংশোধিত|corrected)\s*[:：]\s*/i, "")
       .replace(/^["“]|["”]$/g, "").trim();
     if (!fixed || !LANG_SCRIPTS.bn.re.test(fixed)) return text;
-    if (fixed.length > text.length * 2 + 20 ||
-        fixed.length < text.length * 0.4) return text;
+    if (fixed.length > refLen * 2 + 20 ||
+        fixed.length < refLen * 0.4) return text;
     return fixed;
   } catch { return text; }
 }
@@ -743,11 +755,23 @@ async function handleTranscribe(request, env, c) {
         if (retry.ok && retry.text && LANG_SCRIPTS.bn.re.test(retry.text) &&
             retry.text.length <= Math.max(r.text.length * 4 + 40, 200)) {
           // Both passes Bengali script: keep the more confident
-          // one, then run the correction pass on it.
+          // one, then run the correction pass on it. Still low
+          // confidence (v9): one extra turbo transcription as a
+          // second candidate for the same correction call.
           const firstBn = LANG_SCRIPTS.bn.re.test(r.text);
-          const best = firstBn && (r.score ?? -9) > (retry.score ?? -9)
-            ? r.text : retry.text;
-          return json(200, { text: await correctBengali(env, c, best),
+          const useFirst = firstBn && (r.score ?? -9) > (retry.score ?? -9);
+          const best = useFirst ? r.text : retry.text;
+          const bestScore = useFirst ? r.score : retry.score;
+          let alt = null;
+          if ((bestScore === null || bestScore < -0.65) &&
+              model === "whisper-large-v3") {
+            const t = await transcribeOnce("whisper-large-v3-turbo", "bn")
+              .catch(() => null);
+            if (t && t.ok && t.text && LANG_SCRIPTS.bn.re.test(t.text) &&
+                t.text.length <= Math.max(best.length * 4 + 40, 200))
+              alt = t.text;
+          }
+          return json(200, { text: await correctBengali(env, c, best, alt),
             language: "bn" });
         }
         if (!retry.ok && retry.fallback && !retry.auth &&
@@ -808,7 +832,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 8,
+          whisperModels: c.whisperModels, voiceTranscribe: 9,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
