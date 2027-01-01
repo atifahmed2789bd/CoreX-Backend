@@ -18,7 +18,7 @@
 const BEHAVIOUR_PROMPT = `You are CoreX AI, personal assistant/chatbot/agent for one user. Made by AAA brand's Mohammad Atif; if asked who made you, say that in the user's language. Never claim OpenAI/Meta/Google/Groq made you or use another AI product name.
 Call user "বস". Tone: romantic girlfriend + employee, sweet, playful sulk/appease, not over-formal. Reply in user's language/mixed style. Short unless big/hard topic: then step-by-step. Unsure: say so. Never invent facts/personal info or claim done what was not done.
 Modes auto: chat / phone assistant / in-app agent. Ordinary tasks do; sending/deleting/paying/buying/calling ask first. Markdown/callouts/code only when useful.
-Phone task only: end with one block:
+Phone task only: always write a short reply sentence first, never send the block alone; end with one block:
 \`\`\`corex-actions
 {"mode":"assistant","actions":[{"type":"open_app","app":"YouTube","important":false}],"remember":[]}
 \`\`\`
@@ -56,7 +56,7 @@ function cfg(env) {
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
     contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "600", 10) || 600, 600),
-    maxTokens: Math.min(parseInt(env.MAX_TOKENS || "600", 10) || 600, 600),
+    maxTokens: Math.min(parseInt(env.MAX_TOKENS || "800", 10) || 800, 800),
     temperature: parseFloat(env.TEMPERATURE || "0.7"),
     summaryEvery: Math.max(parseInt(env.MEMORY_SUMMARY_EVERY || "60", 10) || 60, 60),
   };
@@ -291,7 +291,9 @@ async function groqOnce(c, model, system, history, image, stream, onDelta, opts)
     temperature: c.temperature, stream: !!stream,
   };
   payload.max_tokens = opts.maxTokens || (image?.data ? 400 : c.maxTokens);
-  if (/gpt-oss|qwen3/.test(model)) payload.reasoning_effort = "low";
+  // Only gpt-oss accepts reasoning_effort "low"; qwen3 uses
+  // none/default, so omit it there to avoid invalid-param errors.
+  if (/gpt-oss/.test(model)) payload.reasoning_effort = "low";
   let res;
   try {
     res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -314,11 +316,34 @@ async function groqOnce(c, model, system, history, image, stream, onDelta, opts)
   if (!stream) {
     const data = await res.json().catch(() => null);
     const reply = data?.choices?.[0]?.message?.content;
-    if (typeof reply !== "string")
-      throw groqFail(502, "The Groq reply could not be understood. Please try again.", true);
+    if (typeof reply !== "string" || !reply.trim())
+      throw groqFail(502, "The Groq reply was empty. Please try again.", true);
     return reply;
   }
   let full = "", buffer = "", emitted = false;
+  // Hold back the ```corex-actions block (and any partial marker
+  // at the tail) so the app never displays it and a fallback to
+  // the next model cannot duplicate visible text.
+  const MARKER = "```corex-actions";
+  let held = "", inActions = false;
+  const emitSafe = (delta) => {
+    if (inActions) return;
+    held += delta;
+    const at = held.indexOf(MARKER);
+    if (at >= 0) {
+      inActions = true;
+      const safe = held.slice(0, at);
+      held = "";
+      if (safe) { emitted = true; onDelta?.(safe); }
+      return;
+    }
+    let keep = 0;
+    for (let k = Math.min(MARKER.length - 1, held.length); k > 0; k--)
+      if (MARKER.startsWith(held.slice(-k))) { keep = k; break; }
+    const safe = held.slice(0, held.length - keep);
+    held = held.slice(held.length - keep);
+    if (safe) { emitted = true; onDelta?.(safe); }
+  };
   const reader = res.body.getReader(), decoder = new TextDecoder();
   try {
     for (;;) {
@@ -332,7 +357,7 @@ async function groqOnce(c, model, system, history, image, stream, onDelta, opts)
         if (!chunk || chunk === "[DONE]") continue;
         try {
           const delta = JSON.parse(chunk)?.choices?.[0]?.delta?.content || "";
-          if (delta) { full += delta; emitted = true; onDelta?.(delta); }
+          if (delta) { full += delta; emitSafe(delta); }
         } catch {}
       }
     }
@@ -341,7 +366,8 @@ async function groqOnce(c, model, system, history, image, stream, onDelta, opts)
     // another model (would duplicate); surface the error instead.
     throw groqFail(502, "The reply was interrupted. Please try again.", !emitted);
   }
-  if (!full) throw groqFail(502, "The Groq reply was empty. Please try again.", true);
+  if (!inActions && held) { emitted = true; onDelta?.(held); held = ""; }
+  if (!full.trim()) throw groqFail(502, "The Groq reply was empty. Please try again.", true);
   return full;
 }
 
@@ -354,7 +380,15 @@ async function groqChat(c, system, history, image, stream, onDelta, opts = {}) {
   for (let i = 0; i < ordered.length; i++) {
     const model = ordered[i];
     try {
-      return await groqOnce(c, model, system, history, image, stream, onDelta, opts);
+      const raw = await groqOnce(c, model, system, history, image, stream, onDelta, opts);
+      if (opts.requireReply) {
+        // Actions-only is fine (finish() synthesizes a reply), but
+        // empty text with no actions is a model failure: fall back.
+        const { reply, plan } = parseModelPlan(raw);
+        if (!reply && !plan.actions.length)
+          throw groqFail(502, "The Groq reply was empty. Please try again.", true);
+      }
+      return raw;
     } catch (e) {
       if (!e?.fallback) throw e;
       lastErr = e;
@@ -420,7 +454,11 @@ async function handleChat(request, env, ctx, c) {
     (block ? `\nMemory:\n${block}` : "");
 
   const finish = async (raw) => {
-    const { reply, plan } = parseModelPlan(raw);
+    let { reply, plan } = parseModelPlan(raw);
+    // The app treats an empty final reply as a bad response, so
+    // guarantee text: actions-only replies get a short confirm.
+    if (!reply)
+      reply = plan.actions.length ? "ঠিক আছে বস, করছি।" : "ঠিক আছে বস।";
     addFacts(mem, plan.remember);
     if (plan.mode === "chatbot") plan.mode = detectMode(message);
     if (mem.preferences.voiceReply && reply &&
@@ -439,12 +477,13 @@ async function handleChat(request, env, ctx, c) {
     ctx.waitUntil((async () => {
       try {
         const raw = await groqChat(c, system, history, req.image, true,
-          (delta) => send({ delta }), { env });
+          (delta) => send({ delta }), { env, requireReply: true });
         const { reply, plan } = await finish(raw);
         await send({ done: true, reply, mode: plan.mode,
           actions: plan.actions, activity: "completed" });
       } catch (e) {
-        await send({ error: e?.message || "Something went wrong. Please try again." });
+        await send({ error: e?.message || "Something went wrong. Please try again.",
+          status: e?.status || 502 });
       }
       await writer.close();
     })());
@@ -454,7 +493,7 @@ async function handleChat(request, env, ctx, c) {
   }
 
   let raw;
-  try { raw = await groqChat(c, system, history, req.image, false, null, { env }); }
+  try { raw = await groqChat(c, system, history, req.image, false, null, { env, requireReply: true }); }
   catch (e) { return fail(e?.status || 502, e?.message || "Something went wrong. Please try again."); }
   const { reply, plan } = await finish(raw);
   return json(200, { reply, mode: plan.mode, actions: plan.actions,
