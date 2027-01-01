@@ -511,7 +511,10 @@ async function handleChat(request, env, ctx, c) {
 // reports the language as English, so the script itself is checked.
 const LANG_SCRIPTS = {
   bn: { names: ["bengali", "bangla"], re: /[\u0980-\u09FF]/,
-    prompt: "আচ্ছা বস, ঠিক আছে। তুমি কে, তোমার নাম কী, কেমন আছো? ফেসবুকটা ওপেন করো তো, ইউটিউব খোলো, গুগলে খুঁজে দেখো। আমাকে কল করো, মেসেজ পাঠাও, গান চালাও, ভিডিও দেখাও, ছবি তোলো। আজকের আবহাওয়া কেমন, এখন সময় কত, কাল সকালে রিমাইন্ডার দিও। আমি বাংলায় কথা বলছি, তুমি বাংলায় উত্তর দাও, আমাকে সাহায্য করো।" },
+    // Short script anchor only. A long command-vocabulary prompt
+    // (v6) biased Whisper into leaking prompt words and drifting
+    // to other languages; keep content words out.
+    prompt: "আমি বাংলায় কথা বলছি। আজ সকালে ঘুম থেকে উঠে চা খেলাম, তারপর বাইরে গেলাম।" },
   hi: { names: ["hindi"], re: /[\u0900-\u097F]/,
     prompt: "मैं हिंदी में बात कर रहा हूँ। तुम कौन हो, तुम्हारा नाम क्या है, कैसे हो।" },
   mr: { names: ["marathi"], re: /[\u0900-\u097F]/,
@@ -692,44 +695,27 @@ async function handleTranscribe(request, env, c) {
       if (info && !info.re.test(r.text)) retryLang = code;
       else if ((!info || code === "en" || code === "english") &&
                looksRomanBengali(r.text)) retryLang = "bn";
-      // Bengali accuracy: garbled words are common even in Bengali
-      // script, so when Bengali is involved (romanized retry, or
-      // Bengali script with low confidence) run forced-Bengali
-      // passes on large-v3 AND large-v3-turbo and keep the most
-      // confident Bengali-script result. Extra call only on the
-      // Bengali path, never for clear English/other languages.
+      // Bengali path, kept simple (v7): one forced-Bengali retry
+      // on the same model with the short script-anchor prompt.
+      // The v6 dual-model confidence pick and rich vocabulary
+      // prompt made Bengali worse, so they are gone. Retry is
+      // taken when it returns Bengali script; otherwise the
+      // first-pass text is kept.
       const bnLowConf = code === "bn" && LANG_SCRIPTS.bn.re.test(r.text) &&
         (r.score === null || r.score < -0.65);
       if ((retryLang === "bn" || bnLowConf) && !model.includes("distil")) {
-        const candidates = [];
-        if (LANG_SCRIPTS.bn.re.test(r.text))
-          candidates.push({ text: r.text, score: r.score });
-        const bnModels = [...new Set([model,
-          ...c.whisperModels.filter(m => !m.includes("distil"))])];
-        let bnErr = null;
-        for (const bm of bnModels) {
-          const t = await transcribeOnce(bm, "bn");
-          if (t.ok && t.text && LANG_SCRIPTS.bn.re.test(t.text) &&
-              t.text.length <= Math.max(r.text.length * 4 + 40, 200))
-            candidates.push({ text: t.text, score: t.score });
-          else if (!t.ok && t.fallback && !t.auth) {
-            bnErr = t;
-            await markCooldown(env, bm, t.status === 429 ? 3600_000 : 300_000);
-          }
-          if (candidates.length >= 2 &&
-              candidates.every(x => x.score !== null && x.score > -0.35))
-            break; // confident enough; save free-tier calls
-        }
-        if (candidates.length) {
-          candidates.sort((a, b) =>
-            (b.score ?? -9) - (a.score ?? -9));
-          return json(200, { text: candidates[0].text, language: "bn" });
-        }
-        if (bnErr && retryLang === "bn" && !LANG_SCRIPTS.bn.re.test(r.text)) {
-          lastErr = [bnErr.status, bnErr.message];
+        const retry = await transcribeOnce(model, "bn");
+        if (retry.ok && retry.text && LANG_SCRIPTS.bn.re.test(retry.text) &&
+            retry.text.length <= Math.max(r.text.length * 4 + 40, 200))
+          return json(200, { text: retry.text, language: "bn" });
+        if (!retry.ok && retry.fallback && !retry.auth &&
+            !LANG_SCRIPTS.bn.re.test(r.text)) {
+          lastErr = [retry.status, retry.message];
+          await markCooldown(env, model,
+            retry.status === 429 ? 3600_000 : 300_000);
           continue; // next model in chain
         }
-        // No Bengali candidate: keep first text below.
+        // Retry failed or stayed romanized: keep first text below.
       } else if (retryLang && !model.includes("distil")) {
         const retry = await transcribeOnce(model, retryLang);
         if (retry.ok && retry.text &&
@@ -775,7 +761,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 6,
+          whisperModels: c.whisperModels, voiceTranscribe: 7,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
