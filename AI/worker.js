@@ -519,6 +519,10 @@ async function handleTranscribe(request, env, c) {
     out.append("model", model);
     out.append("response_format", "verbose_json");
     out.append("temperature", "0");
+    // No forced language: auto-detect Bengali/English/mixed speech.
+    // The prompt only hints the likely languages for accuracy.
+    if (!model.includes("distil"))
+      out.append("prompt", "বাংলা ও English মিশিয়ে কথা বলা হতে পারে। CoreX AI, বস।");
     let res;
     try {
       res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
@@ -531,8 +535,10 @@ async function handleTranscribe(request, env, c) {
     }
     if (res.ok) {
       const data = await res.json();
-      return json(200, { text: (data.text || "").trim(),
-        language: data.language || "" });
+      const text = (data.text || "").trim();
+      if (!text) return fail(422,
+        "No speech was found in the recording. Please speak clearly and try again.");
+      return json(200, { text, language: data.language || "" });
     }
     const errBody = await res.text();
     const [status, message] = groqError(res.status, errBody);
@@ -569,7 +575,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels,
+          whisperModels: c.whisperModels, voiceTranscribe: 2,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
