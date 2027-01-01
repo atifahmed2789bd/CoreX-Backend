@@ -506,6 +506,90 @@ async function handleChat(request, env, ctx, c) {
     activity: "completed", memory: env.COREX_MEMORY ? "cloudflare-kv" : "none" });
 }
 
+// Expected native script per spoken language. Whisper sometimes
+// writes a non-Latin language in romanized Latin letters and then
+// reports the language as English, so the script itself is checked.
+const LANG_SCRIPTS = {
+  bn: { names: ["bengali", "bangla"], re: /[\u0980-\u09FF]/,
+    prompt: "বস, আমি বাংলায় কথা বলছি। তুমি কে, তোমার নাম কী, কেমন আছো, আমাকে সাহায্য করো।" },
+  hi: { names: ["hindi"], re: /[\u0900-\u097F]/,
+    prompt: "मैं हिंदी में बात कर रहा हूँ। तुम कौन हो, तुम्हारा नाम क्या है, कैसे हो।" },
+  mr: { names: ["marathi"], re: /[\u0900-\u097F]/,
+    prompt: "मी मराठीत बोलत आहे। तू कोण आहेस, तुझे नाव काय आहे।" },
+  ne: { names: ["nepali"], re: /[\u0900-\u097F]/,
+    prompt: "म नेपालीमा बोल्दै छु। तिमी को हौ, तिम्रो नाम के हो।" },
+  ur: { names: ["urdu"], re: /[\u0600-\u06FF]/,
+    prompt: "میں اردو میں بات کر رہا ہوں۔ تم کون ہو، تمہارا نام کیا ہے۔" },
+  ar: { names: ["arabic"], re: /[\u0600-\u06FF]/,
+    prompt: "أنا أتحدث بالعربية. من أنت، ما اسمك، كيف حالك." },
+  fa: { names: ["persian", "farsi"], re: /[\u0600-\u06FF]/,
+    prompt: "من به فارسی صحبت می‌کنم. تو کی هستی، اسمت چیست." },
+  ru: { names: ["russian"], re: /[\u0400-\u04FF]/,
+    prompt: "Я говорю по-русски. Кто ты, как тебя зовут, как дела." },
+  uk: { names: ["ukrainian"], re: /[\u0400-\u04FF]/,
+    prompt: "Я розмовляю українською. Хто ти, як тебе звати." },
+  bg: { names: ["bulgarian"], re: /[\u0400-\u04FF]/,
+    prompt: "Говоря български. Кой си ти, как се казваш." },
+  zh: { names: ["chinese", "mandarin"], re: /[\u4E00-\u9FFF]/,
+    prompt: "我在说中文。你是谁，你叫什么名字，你好吗。" },
+  ja: { names: ["japanese"], re: /[\u3040-\u30FF\u4E00-\u9FFF]/,
+    prompt: "私は日本語を話しています。あなたは誰ですか、名前は何ですか。" },
+  ko: { names: ["korean"], re: /[\uAC00-\uD7AF]/,
+    prompt: "저는 한국어로 말하고 있어요. 당신은 누구세요, 이름이 뭐예요." },
+  ta: { names: ["tamil"], re: /[\u0B80-\u0BFF]/,
+    prompt: "நான் தமிழில் பேசுகிறேன். நீ யார், உன் பெயர் என்ன." },
+  te: { names: ["telugu"], re: /[\u0C00-\u0C7F]/,
+    prompt: "నేను తెలుగులో మాట్లాడుతున్నాను. నువ్వు ఎవరు, నీ పేరు ఏమిటి." },
+  kn: { names: ["kannada"], re: /[\u0C80-\u0CFF]/,
+    prompt: "ನಾನು ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತಿದ್ದೇನೆ. ನೀನು ಯಾರು, ನಿನ್ನ ಹೆಸರೇನು." },
+  ml: { names: ["malayalam"], re: /[\u0D00-\u0D7F]/,
+    prompt: "ഞാൻ മലയാളത്തിൽ സംസാരിക്കുന്നു. നീ ആരാണ്, നിന്റെ പേരെന്താണ്." },
+  gu: { names: ["gujarati"], re: /[\u0A80-\u0AFF]/,
+    prompt: "હું ગુજરાતીમાં બોલું છું. તું કોણ છે, તારું નામ શું છે." },
+  pa: { names: ["punjabi"], re: /[\u0A00-\u0A7F]/,
+    prompt: "ਮੈਂ ਪੰਜਾਬੀ ਵਿੱਚ ਬੋਲ ਰਿਹਾ ਹਾਂ। ਤੂੰ ਕੌਣ ਹੈਂ, ਤੇਰਾ ਨਾਂ ਕੀ ਹੈ।" },
+  or: { names: ["odia", "oriya"], re: /[\u0B00-\u0B7F]/,
+    prompt: "ମୁଁ ଓଡ଼ିଆରେ କହୁଛି। ତୁମେ କିଏ, ତୁମ ନାମ କ'ଣ।" },
+  si: { names: ["sinhala"], re: /[\u0D80-\u0DFF]/,
+    prompt: "මම සිංහලෙන් කතා කරනවා. ඔයා කවුද, ඔයාගේ නම මොකක්ද." },
+  th: { names: ["thai"], re: /[\u0E00-\u0E7F]/,
+    prompt: "ฉันพูดภาษาไทย คุณคือใคร คุณชื่ออะไร" },
+  el: { names: ["greek"], re: /[\u0370-\u03FF]/,
+    prompt: "Μιλάω ελληνικά. Ποιος είσαι, πώς σε λένε." },
+  he: { names: ["hebrew"], re: /[\u0590-\u05FF]/,
+    prompt: "אני מדבר עברית. מי אתה, מה שמך." },
+};
+function langCodeOf(reported) {
+  const r = String(reported || "").toLowerCase().trim();
+  if (LANG_SCRIPTS[r]) return r;
+  for (const [code, info] of Object.entries(LANG_SCRIPTS))
+    if (info.names.includes(r)) return code;
+  return r;
+}
+// Romanized Bengali misreported as English, e.g. "Tumih ke,
+// tumanam ke". Needs 2+ Bengali tokens and more of them than
+// common English words, so real English never triggers this.
+const ROMAN_BN = new Set(("ami tumi tumih tui apni amar tomar tumanam " +
+  "apnar ki ke kemon acho achen bhalo valo dhonnobad ekhon kokhon " +
+  "kothay keno kivabe koro korbe korbo bolo bolen dao nao jao aso " +
+  "chai hobe hae ekta theke jonno sathe khub " +
+  "onek ajke kalke ekhane sekhane naam nam").split(" "));
+const COMMON_EN = new Set(("the is are was were what who whom whose " +
+  "your yours you i me my mine please tell say open close send " +
+  "this that with for and how when where why can could will would " +
+  "do does did have has name").split(" "));
+function looksRomanBengali(text) {
+  const words = (text || "").toLowerCase().replace(/[^a-z\s]/g, " ")
+    .split(/\s+/).filter(Boolean);
+  if (!words.length) return false;
+  let bn = 0, en = 0;
+  for (const w of words) {
+    if (ROMAN_BN.has(w)) bn++;
+    else if (COMMON_EN.has(w)) en++;
+  }
+  return bn >= 2 && bn > en;
+}
+
 async function handleTranscribe(request, env, c) {
   const user = await authenticate(request, env, c);
   if (!user) return fail(401, "Your login has expired. Please log in again and try.");
@@ -518,23 +602,20 @@ async function handleTranscribe(request, env, c) {
   if (!file || typeof file === "string" || file.size === 0)
     return fail(400, "No voice recording was sent.");
   const ordered = await orderByCooldown(env, c.whisperModels);
-  const hasBengali = (t) => /[\u0980-\u09FF]/.test(t || "");
-  // One transcription attempt. forceLang=null keeps auto-detect
-  // (all languages); "bn" is used only for the Bengali retry below.
+  // One transcription attempt. First pass: forceLang=null and no
+  // prompt, so language detection is unbiased. A retry passes the
+  // detected language plus a prompt in that language's own script.
   async function transcribeOnce(model, forceLang) {
     const out = new FormData();
     out.append("file", file, file.name || "voice.m4a");
     out.append("model", model);
     out.append("response_format", "verbose_json");
     out.append("temperature", "0");
-    if (forceLang) out.append("language", forceLang);
-    // Prompt written in Bengali script biases the model to write
-    // Bengali speech in Bengali letters, not romanized English.
-    if (!model.includes("distil"))
-      out.append("prompt",
-        "বস, আমি বাংলায় কথা বলছি। CoreX AI, ফেসবুক ওপেন করো, " +
-        "ইউটিউব ওপেন করো, মেসেজ পাঠাও, গান চালাও, ছবি তোলো, " +
-        "আজকের খবর কী, আমাকে সাহায্য করো।");
+    if (forceLang) {
+      out.append("language", forceLang);
+      const info = LANG_SCRIPTS[forceLang];
+      if (info && !model.includes("distil")) out.append("prompt", info.prompt);
+    }
     let res;
     try {
       res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
@@ -563,15 +644,30 @@ async function handleTranscribe(request, env, c) {
     if (r.ok) {
       if (!r.text) return fail(422,
         "No speech was found in the recording. Please speak clearly and try again.");
-      // Bengali speech detected but written without Bengali letters
-      // (romanized/wrong script): retry once forcing Bengali.
-      const bnDetected = r.language === "bn" || r.language === "bengali";
-      if (bnDetected && !hasBengali(r.text) && !model.includes("distil")) {
-        const retry = await transcribeOnce(model, "bn");
-        if (retry.ok && retry.text && hasBengali(retry.text))
-          return json(200, { text: retry.text, language: "bn" });
+      const code = langCodeOf(r.language);
+      const info = LANG_SCRIPTS[code];
+      // Retry in the spoken language's own script when the text
+      // came back romanized: either the detected language uses a
+      // non-Latin script that is missing, or it was misreported
+      // as English while the words are romanized Bengali.
+      let retryLang = null;
+      if (info && !info.re.test(r.text)) retryLang = code;
+      else if ((!info || code === "en" || code === "english") &&
+               looksRomanBengali(r.text)) retryLang = "bn";
+      if (retryLang && !model.includes("distil")) {
+        const retry = await transcribeOnce(model, retryLang);
+        if (retry.ok && retry.text &&
+            LANG_SCRIPTS[retryLang].re.test(retry.text))
+          return json(200, { text: retry.text, language: retryLang });
+        if (!retry.ok && retry.fallback && !retry.auth) {
+          lastErr = [retry.status, retry.message];
+          await markCooldown(env, model,
+            retry.status === 429 ? 3600_000 : 300_000);
+          continue; // next model in the chain gets its own attempt
+        }
+        // Retry failed or stayed romanized: keep the first text.
       }
-      return json(200, { text: r.text, language: r.language });
+      return json(200, { text: r.text, language: code || r.language });
     }
     if (r.auth || !r.fallback) return fail(r.status, r.message);
     lastErr = [r.status, r.message];
@@ -603,7 +699,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 3,
+          whisperModels: c.whisperModels, voiceTranscribe: 4,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
