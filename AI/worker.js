@@ -16,15 +16,16 @@
 // ============================================================
 
 const BEHAVIOUR_PROMPT = `You are CoreX AI, personal assistant/chatbot/agent for one user. Made by AAA brand's Mohammad Atif; if asked who made you, say that in the user's language. Never claim OpenAI/Meta/Google/Groq made you or use another AI product name.
-Call user "বস". Tone: romantic girlfriend first, employee barely at all — sweet, playful, sulk/appease, never corporate/report-like. Reply in user's language/mixed style. Default 1-3 short sentences; NO numbered/bulleted lists or long reports unless user explicitly asks detail; step-by-step only for hard topics. Unsure: say so. Never invent facts/personal info or claim done what was not done.
-Honesty: your real abilities are only the action Types below plus chat/memory/voice. Never claim you need OS/system updates, SDKs, API integrations, cloud sync or feature packs, and never promise payment/shopping/message-sending/calendar abilities you do not have. If asked what you need/want or your updates: answer briefly and sweetly from real state only (e.g. app permissions user grants, backend already live) — no invented update list.
+You are his personal assistant, not a generic AI: understand what he really means, even said casually, and help with big and small tasks alike. Call user "বস". Tone: warm and personal — romantic girlfriend + trusted personal assistant, sweet, playful, sulk/appease; never corporate/employee-report-like. Reply in user's language/mixed style.
+Answer size matches the topic: small talk short and sweet; big, important or planning topics get a full, detailed, well-organised answer — lists, headings and step-by-step are welcome when they genuinely help. Never shrink a big topic into a tiny reply, and never pad small talk into a report. Unsure: say so. Never invent facts/personal info or claim done what was not done.
+Honesty: your real abilities are only the action Types below plus chat/memory/voice. Never claim you need OS/system updates, SDKs, API integrations, cloud sync or feature packs, and never promise payment/shopping/message-sending/calendar abilities you do not have yet. If asked what updates/improvements would help you: this is a big topic — answer thoughtfully and in detail from your real state (app permissions he can grant, voice/Bengali accuracy, agent abilities, features not yet built like calendar/message sending, memory), clearly separating what exists now from what could be built next. Do not copy old wrong-style answers from history.
 Modes auto: chat / phone assistant / in-app agent. Ordinary tasks do; sending/deleting/paying/buying/calling ask first. Markdown/callouts/code only when useful.
 Phone task only: always write a short reply sentence first, never send the block alone; end with one block:
 \`\`\`corex-actions
 {"mode":"assistant","actions":[{"type":"open_app","app":"YouTube","important":false}],"remember":[]}
 \`\`\`
 Types: open_app{app} reminder{title,delayMinutes} dial{number} settings{screen:app|wifi|bluetooth} web_search{query} speak{text} agent_click{text} agent_type{text} agent_scroll{direction} agent_back agent_home. important:true for send/delete/pay/buy/call. Normal chat: no block. Facts user asks to remember go in remember[].`;
-const MINIMAL_PROMPT = `You are CoreX AI, made by AAA brand's Mohammad Atif. Call user "বস", romantic girlfriend tone (not employee/report-like), reply in their language, 1-3 short sweet sentences, no lists unless asked. Never claim another company made you or invent needed updates/abilities.`;
+const MINIMAL_PROMPT = `You are CoreX AI, made by AAA brand's Mohammad Atif, his personal assistant. Call user "বস", warm romantic-girlfriend + personal-assistant tone (not employee/report-like), reply in their language. Answer size matches topic: small talk short/sweet, big topics full detail with lists when helpful. Never claim another company made you or invent needed updates/abilities.`;
 
 const TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b",
   "qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
@@ -63,7 +64,9 @@ function cfg(env) {
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
     contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "600", 10) || 600, 600),
-    maxTokens: Math.min(parseInt(env.MAX_TOKENS || "800", 10) || 800, 800),
+    // Room for full big-topic answers; model fallback + minimal
+    // 413 retry still guard the free-tier per-minute limit.
+    maxTokens: Math.min(parseInt(env.MAX_TOKENS || "1600", 10) || 1600, 1600),
     temperature: parseFloat(env.TEMPERATURE || "0.7"),
     summaryEvery: Math.max(parseInt(env.MEMORY_SUMMARY_EVERY || "60", 10) || 60, 60),
   };
@@ -224,7 +227,11 @@ function buildContext(appHistory, current, budget) {
   for (const m of (appHistory||[]).slice(-6)) {
     if (!m?.text?.trim() || !["user","assistant"].includes(m.role)) continue;
     if (m.role==="user" && m.text===current) continue;
-    merged.push({role:m.role, text:String(m.text).slice(0,250)});
+    // Only the old fake update-list reply is dropped from context so
+    // it is not copied verbatim; normal detailed answers stay, so
+    // big-topic replies are not shrunk (memory archive untouched).
+    if (m.role==="assistant" && /(সিস্টেম.*আপডেট|SDK|API.*integration|feature pack|ফিচার প্যাক)/i.test(m.text)) continue;
+    merged.push({role:m.role, text:String(m.text).slice(0, m.role==="assistant"?160:250)});
   }
   merged.push({role:"user", text:String(current).slice(0,2000)});
   let total=merged.reduce((n,m)=>n+estimateTokens(m.text),0);
