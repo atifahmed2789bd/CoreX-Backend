@@ -29,6 +29,8 @@ const TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b",
   "qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
 const VISION_MODELS = ["qwen/qwen3.8-27b",
   "meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-120b"];
+const WHISPER_MODELS = ["whisper-large-v3-turbo", "whisper-large-v3",
+  "distil-whisper-large-v3-en"]; // last one is English-only: final fallback
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
 function textChain(env) {
   if (env.GROQ_MODELS) return dedupe(String(env.GROQ_MODELS).split(","));
@@ -37,14 +39,20 @@ function textChain(env) {
 function visionChain(env) {
   return dedupe([env.GROQ_VISION_MODEL, ...VISION_MODELS]);
 }
+function whisperChain(env) {
+  if (env.GROQ_WHISPER_MODELS)
+    return dedupe(String(env.GROQ_WHISPER_MODELS).split(","));
+  return dedupe([env.GROQ_WHISPER_MODEL, ...WHISPER_MODELS]);
+}
 
 function cfg(env) {
-  const models = textChain(env), visionModels = visionChain(env);
+  const models = textChain(env), visionModels = visionChain(env),
+    whisperModels = whisperChain(env);
   return {
     groqKey: (env.GROQ_API_KEY || "").trim(),
     model: models[0], models,
     visionModel: visionModels[0], visionModels,
-    whisperModel: env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo",
+    whisperModel: whisperModels[0], whisperModels,
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
     contextBudget: Math.min(parseInt(env.CONTEXT_TOKEN_BUDGET || "600", 10) || 600, 600),
@@ -464,20 +472,40 @@ async function handleTranscribe(request, env, c) {
   const file = form.get("file");
   if (!file || typeof file === "string" || file.size === 0)
     return fail(400, "No voice recording was sent.");
-  const out = new FormData();
-  out.append("file", file, file.name || "voice.m4a");
-  out.append("model", c.whisperModel);
-  out.append("response_format", "verbose_json");
-  out.append("temperature", "0");
-  let res;
-  try {
-    res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${c.groqKey}` }, body: out });
-  } catch { return fail(502, "Could not reach Groq for voice analysis. Please try again."); }
-  if (!res.ok) { const [s, m] = groqError(res.status, await res.text()); return fail(s, m); }
-  const data = await res.json();
-  return json(200, { text: (data.text || "").trim(), language: data.language || "" });
+  const ordered = await orderByCooldown(env, c.whisperModels);
+  let lastErr = null;
+  for (const model of ordered) {
+    const out = new FormData();
+    out.append("file", file, file.name || "voice.m4a");
+    out.append("model", model);
+    out.append("response_format", "verbose_json");
+    out.append("temperature", "0");
+    let res;
+    try {
+      res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${c.groqKey}` }, body: out });
+    } catch {
+      lastErr = [502, "Could not reach Groq for voice analysis. Please try again."];
+      await markCooldown(env, model, 300_000);
+      continue;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      return json(200, { text: (data.text || "").trim(),
+        language: data.language || "" });
+    }
+    const errBody = await res.text();
+    const [status, message] = groqError(res.status, errBody);
+    if (res.status === 401 || res.status === 403) return fail(status, message);
+    const fallback = res.status === 429 || res.status === 413 ||
+      res.status >= 500 || isModelError(res.status, errBody);
+    if (!fallback) return fail(status, message);
+    lastErr = [status, message];
+    await markCooldown(env, model, res.status === 429 ? 3600_000 : 300_000);
+  }
+  return fail(lastErr?.[0] || 502,
+    lastErr?.[1] || "Voice analysis is unavailable right now. Please try again.");
 }
 
 export default {
@@ -502,6 +530,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
+          whisperModels: c.whisperModels,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
