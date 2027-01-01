@@ -627,6 +627,33 @@ function looksRomanBengali(text) {
   return false;
 }
 
+// Bengali correction pass (v8): Whisper gets Bengali script right
+// but garbles words (ফেস্ভুক, ওপন). A fast text model fixes only
+// spelling/word errors. Any failure or suspicious output keeps
+// the raw transcription. Bengali path only; other languages get
+// no extra call.
+async function correctBengali(env, c, text) {
+  if (!text || !LANG_SCRIPTS.bn.re.test(text)) return text;
+  const system = "তুমি বাংলা বানান শোধরানোর কাজ করো। নিচের লেখাটা voice থেকে এসেছে, কিছু শব্দ ভুল শোনা হতে পারে। শুধু বানান ও ভুল শব্দ ঠিক করো। অর্থ, ভাষা, নাম বদলাবে না। অনুবাদ করবে না। নতুন কথা যোগ করবে না, কোনো কথা বাদ দেবে না। শুধু শোধরানো লেখাটাই দাও, ব্যাখ্যা নয়।\n" +
+    "উদাহরণ: \"আছা তুমা কে কে আনি এছে ফেস্ভুক টা ওপন করো তো\" -> \"আচ্ছা তুমি কে, ফেসবুকটা ওপেন করো তো\"\n" +
+    "উদাহরণ: \"ইউটিউব খলো গান চালও\" -> \"ইউটিউব খোলো, গান চালাও\"";
+  try {
+    const raw = await groqChat({ ...c, temperature: 0 }, system,
+      [{ role: "user", text }], null, false, null,
+      { env, maxTokens: Math.min(600, Math.max(100, text.length * 2)),
+        chain: dedupe(["llama-3.1-8b-instant", "openai/gpt-oss-20b",
+          ...c.models]) });
+    const fixed = String(raw || "").trim()
+      .replace(/^```[a-z]*\n?|```$/g, "")
+      .replace(/^(শোধরানো লেখা|সংশোধিত|corrected)\s*[:：]\s*/i, "")
+      .replace(/^["“]|["”]$/g, "").trim();
+    if (!fixed || !LANG_SCRIPTS.bn.re.test(fixed)) return text;
+    if (fixed.length > text.length * 2 + 20 ||
+        fixed.length < text.length * 0.4) return text;
+    return fixed;
+  } catch { return text; }
+}
+
 async function handleTranscribe(request, env, c) {
   const user = await authenticate(request, env, c);
   if (!user) return fail(401, "Your login has expired. Please log in again and try.");
@@ -714,8 +741,15 @@ async function handleTranscribe(request, env, c) {
       if ((retryLang === "bn" || bnLowConf) && !model.includes("distil")) {
         const retry = await transcribeOnce(model, "bn");
         if (retry.ok && retry.text && LANG_SCRIPTS.bn.re.test(retry.text) &&
-            retry.text.length <= Math.max(r.text.length * 4 + 40, 200))
-          return json(200, { text: retry.text, language: "bn" });
+            retry.text.length <= Math.max(r.text.length * 4 + 40, 200)) {
+          // Both passes Bengali script: keep the more confident
+          // one, then run the correction pass on it.
+          const firstBn = LANG_SCRIPTS.bn.re.test(r.text);
+          const best = firstBn && (r.score ?? -9) > (retry.score ?? -9)
+            ? r.text : retry.text;
+          return json(200, { text: await correctBengali(env, c, best),
+            language: "bn" });
+        }
         if (!retry.ok && retry.fallback && !retry.auth &&
             !LANG_SCRIPTS.bn.re.test(r.text)) {
           lastErr = [retry.status, retry.message];
@@ -737,6 +771,11 @@ async function handleTranscribe(request, env, c) {
           continue;
         }
       }
+      // Bengali script already (confident first pass, or retry
+      // failed): correction pass only. Other languages unchanged.
+      if (LANG_SCRIPTS.bn.re.test(r.text))
+        return json(200, { text: await correctBengali(env, c, r.text),
+          language: "bn" });
       return json(200, { text: r.text, language: code || r.language });
     }
     if (r.auth || !r.fallback) return fail(r.status, r.message);
@@ -769,7 +808,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 7,
+          whisperModels: c.whisperModels, voiceTranscribe: 8,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
