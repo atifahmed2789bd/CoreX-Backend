@@ -25,11 +25,25 @@ Phone task only: end with one block:
 Types: open_app{app} reminder{title,delayMinutes} dial{number} settings{screen:app|wifi|bluetooth} web_search{query} speak{text} agent_click{text} agent_type{text} agent_scroll{direction} agent_back agent_home. important:true for send/delete/pay/buy/call. Normal chat: no block. Facts user asks to remember go in remember[].`;
 const MINIMAL_PROMPT = `You are CoreX AI, made by AAA brand's Mohammad Atif. Call user "বস", reply in their language, short and sweet. Never claim another company made you.`;
 
+const TEXT_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b", "llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
+const VISION_MODELS = ["qwen/qwen3.8-27b",
+  "meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-120b"];
+const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
+function textChain(env) {
+  if (env.GROQ_MODELS) return dedupe(String(env.GROQ_MODELS).split(","));
+  return dedupe([env.GROQ_MODEL, ...TEXT_MODELS]);
+}
+function visionChain(env) {
+  return dedupe([env.GROQ_VISION_MODEL, ...VISION_MODELS]);
+}
+
 function cfg(env) {
+  const models = textChain(env), visionModels = visionChain(env);
   return {
     groqKey: (env.GROQ_API_KEY || "").trim(),
-    model: env.GROQ_MODEL || "openai/gpt-oss-120b",
-    visionModel: env.GROQ_VISION_MODEL || env.GROQ_MODEL || "openai/gpt-oss-120b",
+    model: models[0], models,
+    visionModel: visionModels[0], visionModels,
     whisperModel: env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo",
     firebaseProject: env.FIREBASE_PROJECT_ID || "aaa-corexai",
     requireAuth: String(env.REQUIRE_AUTH ?? "true").toLowerCase() !== "false",
@@ -229,16 +243,47 @@ function groqMessages(system, history, image) {
   });
   return messages;
 }
-async function groqChat(c, system, history, image, stream, onDelta, opts = {}) {
-  if (!c.groqKey) throw [500,
-    "AI is not connected yet. Add GROQ_API_KEY in the Worker Settings > Variables and Secrets, then deploy again."];
+// ---------- model cooldown (skip exhausted models first) ----------
+const cooldownUntil = new Map();
+async function orderByCooldown(env, chain) {
+  const now = Date.now(), ready = [], cooling = [];
+  for (const model of chain) {
+    let until = cooldownUntil.get(model) || 0;
+    if (until <= now && env?.COREX_MEMORY) {
+      try {
+        const v = await env.COREX_MEMORY.get("model-cooldown:" + model);
+        until = parseInt(v || "0", 10) || 0;
+        if (until > now) cooldownUntil.set(model, until);
+      } catch {}
+    }
+    (until > now ? cooling : ready).push(model);
+  }
+  return [...ready, ...cooling]; // cooling models still tried last
+}
+async function markCooldown(env, model, ms) {
+  cooldownUntil.set(model, Date.now() + ms);
+  if (env?.COREX_MEMORY) {
+    try {
+      await env.COREX_MEMORY.put("model-cooldown:" + model,
+        String(Date.now() + ms),
+        { expirationTtl: Math.max(60, Math.ceil(ms / 1000)) });
+    } catch {}
+  }
+}
+const groqFail = (status, message, fallback) => ({ status, message, fallback });
+function isModelError(status, body) {
+  return (status === 400 || status === 404) &&
+    /model/i.test(body || "");
+}
+
+async function groqOnce(c, model, system, history, image, stream, onDelta, opts) {
   const payload = {
-    model: image?.data ? c.visionModel : c.model,
+    model,
     messages: groqMessages(system, history, image),
     temperature: c.temperature, stream: !!stream,
   };
   payload.max_tokens = opts.maxTokens || (image?.data ? 400 : c.maxTokens);
-  if (/gpt-oss/.test(payload.model)) payload.reasoning_effort = "low";
+  if (/gpt-oss|qwen3/.test(model)) payload.reasoning_effort = "low";
   let res;
   try {
     res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -247,44 +292,78 @@ async function groqChat(c, system, history, image, stream, onDelta, opts = {}) {
         "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-  } catch { throw [502, "Could not reach Groq. Please try again."]; }
+  } catch { throw groqFail(502, "Could not reach Groq. Please try again.", true); }
   if (!res.ok) {
     const errBody = await res.text();
-    /* Groq free tier allows 8,000 tokens/minute: a request bigger
-       than that is refused (413). Retry once with only the newest
-       half of the history so the user still gets an answer. */
-    if ((res.status === 413 || /too large|tokens per minute/i.test(errBody)) && !opts.retried) {
-      const last=[...history].reverse().find((m)=>m.role==="user");
-      return groqChat(c, MINIMAL_PROMPT, last?[last]:history.slice(-1),
-        image, stream, onDelta, {maxTokens:300, retried:true});
-    }
-    throw groqError(res.status, errBody);
+    const [status, message] = groqError(res.status, errBody);
+    if (res.status === 401 || res.status === 403)
+      throw groqFail(status, message, false); // bad key: stop, no fallback
+    const fallback = res.status === 429 || res.status === 413 ||
+      res.status >= 500 || isModelError(res.status, errBody) ||
+      /too large|tokens per minute|rate limit/i.test(errBody);
+    throw groqFail(status, message, fallback);
   }
   if (!stream) {
-    const data = await res.json();
+    const data = await res.json().catch(() => null);
     const reply = data?.choices?.[0]?.message?.content;
     if (typeof reply !== "string")
-      throw [502, "The Groq reply could not be understood. Please try again."];
+      throw groqFail(502, "The Groq reply could not be understood. Please try again.", true);
     return reply;
   }
-  let full = "", buffer = "";
+  let full = "", buffer = "", emitted = false;
   const reader = res.body.getReader(), decoder = new TextDecoder();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop();
-    for (const line of lines) {
-      const chunk = line.replace(/^data:\s*/, "").trim();
-      if (!chunk || chunk === "[DONE]") continue;
-      try {
-        const delta = JSON.parse(chunk)?.choices?.[0]?.delta?.content || "";
-        if (delta) { full += delta; onDelta?.(delta); }
-      } catch {}
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const line of lines) {
+        const chunk = line.replace(/^data:\s*/, "").trim();
+        if (!chunk || chunk === "[DONE]") continue;
+        try {
+          const delta = JSON.parse(chunk)?.choices?.[0]?.delta?.content || "";
+          if (delta) { full += delta; emitted = true; onDelta?.(delta); }
+        } catch {}
+      }
+    }
+  } catch {
+    // Mid-stream failure after text was shown: never restart on
+    // another model (would duplicate); surface the error instead.
+    throw groqFail(502, "The reply was interrupted. Please try again.", !emitted);
+  }
+  if (!full) throw groqFail(502, "The Groq reply was empty. Please try again.", true);
+  return full;
+}
+
+async function groqChat(c, system, history, image, stream, onDelta, opts = {}) {
+  if (!c.groqKey) throw groqFail(500,
+    "AI is not connected yet. Add GROQ_API_KEY in the Worker Settings > Variables and Secrets, then deploy again.", false);
+  const chain = opts.chain || (image?.data ? c.visionModels : c.models);
+  const ordered = await orderByCooldown(opts.env, chain);
+  let lastErr = null;
+  for (let i = 0; i < ordered.length; i++) {
+    const model = ordered[i];
+    try {
+      return await groqOnce(c, model, system, history, image, stream, onDelta, opts);
+    } catch (e) {
+      if (!e?.fallback) throw e;
+      lastErr = e;
+      await markCooldown(opts.env, model,
+        e.status === 429 ? 3600_000 : 300_000);
+      const isLast = i === ordered.length - 1;
+      // 413 on the last model: one truly minimal retry there.
+      if (isLast && e.status === 413 && !opts.retried) {
+        const last = [...history].reverse().find((m) => m.role === "user");
+        return groqChat(c, MINIMAL_PROMPT, last ? [last] : history.slice(-1),
+          image, stream, onDelta,
+          { ...opts, chain: [model], maxTokens: 300, retried: true });
+      }
+      // otherwise fall through to the next model, same small payload
     }
   }
-  return full;
+  throw lastErr || groqFail(502, "No AI model is available right now. Please try again in a little while.", false);
 }
 
 async function maybeSummarize(env, c, mem) {
@@ -298,7 +377,8 @@ async function maybeSummarize(env, c, mem) {
   try {
     const summary = await groqChat(c,
       "You maintain long-term memory notes. Reply with notes only.",
-      [{ role: "user", text: prompt }], null, false, null, {maxTokens:250});
+      [{ role: "user", text: prompt }], null, false, null,
+      { maxTokens: 250, env, chain: dedupe(["openai/gpt-oss-20b", ...c.models]) });
     if (summary.trim()) {
       mem.summary = summary.trim().slice(0,800);
       mem.summarizedCount = Math.max(0, mem.messageCount - 2);
@@ -351,12 +431,12 @@ async function handleChat(request, env, ctx, c) {
     ctx.waitUntil((async () => {
       try {
         const raw = await groqChat(c, system, history, req.image, true,
-          (delta) => send({ delta }));
+          (delta) => send({ delta }), { env });
         const { reply, plan } = await finish(raw);
         await send({ done: true, reply, mode: plan.mode,
           actions: plan.actions, activity: "completed" });
       } catch (e) {
-        await send({ error: Array.isArray(e) ? e[1] : "Something went wrong. Please try again." });
+        await send({ error: e?.message || "Something went wrong. Please try again." });
       }
       await writer.close();
     })());
@@ -366,8 +446,8 @@ async function handleChat(request, env, ctx, c) {
   }
 
   let raw;
-  try { raw = await groqChat(c, system, history, req.image, false); }
-  catch (e) { return fail(e[0] || 502, e[1] || "Something went wrong. Please try again."); }
+  try { raw = await groqChat(c, system, history, req.image, false, null, { env }); }
+  catch (e) { return fail(e?.status || 502, e?.message || "Something went wrong. Please try again."); }
   const { reply, plan } = await finish(raw);
   return json(200, { reply, mode: plan.mode, actions: plan.actions,
     activity: "completed", memory: env.COREX_MEMORY ? "cloudflare-kv" : "none" });
@@ -420,7 +500,8 @@ export default {
       if ((url.pathname === "/api/health" || url.pathname === "/healthz"))
         return json(200, { ok: true, service: "CoreX AI backend",
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
-          visionModel: c.visionModel, whisperModel: c.whisperModel,
+          models: c.models, visionModel: c.visionModel,
+          visionModels: c.visionModels, whisperModel: c.whisperModel,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
