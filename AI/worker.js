@@ -35,7 +35,16 @@ const VISION_MODELS = ["qwen/qwen3.8-27b",
 // turbo is faster but weaker on Bengali; distil is English-only.
 const WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo",
   "distil-whisper-large-v3-en"]; // last one is English-only: final fallback
+// Gemini voice models, best first. A model name can 404 for a
+// given key/project (not enabled there), so transcribe tries the
+// next one on 404 instead of giving up to Whisper immediately.
+const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite",
+  "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"];
+let geminiWorkingModel = null; // in-isolate cache of last model that worked
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
+function geminiChain(env) {
+  return dedupe([env.GEMINI_MODEL, ...GEMINI_MODELS]);
+}
 function textChain(env) {
   if (env.GROQ_MODELS) return dedupe(String(env.GROQ_MODELS).split(","));
   return dedupe([env.GROQ_MODEL, ...TEXT_MODELS]);
@@ -59,7 +68,8 @@ function cfg(env) {
   return {
     groqKey: (env.GROQ_API_KEY || "").trim(),
     geminiKey: (env.GEMINI_API_KEY || "").trim(),
-    geminiModel: (env.GEMINI_MODEL || "gemini-2.5-flash").trim(),
+    geminiModels: geminiChain(env),
+    geminiModel: geminiChain(env)[0],
     model: models[0], models,
     visionModel: visionModels[0], visionModels,
     whisperModel: whisperModels[0], whisperModels,
@@ -676,12 +686,14 @@ async function correctBengali(env, c, text, altText) {
 }
 
 
-// Gemini voice transcription (v10): user approved using Gemini's
-// free tier for voice. When GEMINI_API_KEY is set, Gemini hears the
-// audio first (strong Bengali); any failure, empty output, or a
-// romanized-Bengali result falls back to the Whisper chain below.
-// No Bengali correction pass on Gemini output — it is already
-// clean, and skipping it saves free quota.
+// Gemini voice transcription (v10, model chain v11): user approved
+// using Gemini's free tier for voice. When GEMINI_API_KEY is set,
+// Gemini hears the audio first (strong Bengali), best model first;
+// a 404 (model not available for this key/project) tries the next
+// Gemini model, while 429/auth stops the chain. Any other failure,
+// empty output, or a romanized-Bengali result falls back to the
+// Whisper chain below. No Bengali correction pass on Gemini output
+// — it is already clean, and skipping it saves free quota.
 function scriptLanguage(text) {
   for (const [code, info] of Object.entries(LANG_SCRIPTS))
     if (info.re.test(text)) return code;
@@ -696,25 +708,36 @@ async function geminiTranscribe(c, file) {
       bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
     const mime = file.type && file.type.startsWith("audio/")
       ? file.type : "audio/mp4";
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(c.geminiModel)}:generateContent`,
-      { method: "POST",
-        headers: { "Content-Type": "application/json",
-          "x-goog-api-key": c.geminiKey },
-        body: JSON.stringify({
-          contents: [{ parts: [
-            { text: "Transcribe this audio exactly as spoken. Write it in the spoken language's own script (Bengali speech in Bengali script, Hindi in Devanagari, Urdu in Urdu script, English in English). Do not translate. Output only the transcript, nothing else. If there is no speech, output nothing." },
-            { inlineData: { mimeType: mime, data: btoa(bin) } },
-          ] }],
-          generationConfig: { temperature: 0 },
-        }) });
-    if (!res.ok) return null;
-    const data = await res.json().catch(() => ({}));
-    const text = (data.candidates?.[0]?.content?.parts || [])
-      .map((x) => x.text || "").join("").trim()
-      .replace(/^```[a-z]*\n?|```$/g, "").trim();
-    if (!text || looksRomanBengali(text)) return null;
-    return { text, language: scriptLanguage(text) };
+    const body = JSON.stringify({
+      contents: [{ parts: [
+        { text: "Transcribe this audio exactly as spoken. Write it in the spoken language's own script (Bengali speech in Bengali script, Hindi in Devanagari, Urdu in Urdu script, English in English). Do not translate. Output only the transcript, nothing else. If there is no speech, output nothing." },
+        { inlineData: { mimeType: mime, data: btoa(bin) } },
+      ] }],
+      generationConfig: { temperature: 0 },
+    });
+    // Cached working model first, then the chain in order.
+    const chain = dedupe([geminiWorkingModel, ...c.geminiModels]);
+    for (const model of chain) {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        { method: "POST",
+          headers: { "Content-Type": "application/json",
+            "x-goog-api-key": c.geminiKey },
+          body });
+      if (res.status === 404) {
+        if (geminiWorkingModel === model) geminiWorkingModel = null;
+        continue; // model not available for this key: try next
+      }
+      if (!res.ok) return null; // 429/auth/etc: stop, use Whisper
+      const data = await res.json().catch(() => ({}));
+      const text = (data.candidates?.[0]?.content?.parts || [])
+        .map((x) => x.text || "").join("").trim()
+        .replace(/^```[a-z]*\n?|```$/g, "").trim();
+      if (!text || looksRomanBengali(text)) return null;
+      geminiWorkingModel = model;
+      return { text, language: scriptLanguage(text) };
+    }
+    return null;
   } catch { return null; }
 }
 
@@ -888,8 +911,10 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 10,
+          whisperModels: c.whisperModels, voiceTranscribe: 11,
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
+          geminiModels: c.geminiModels,
+          geminiWorkingModel,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
