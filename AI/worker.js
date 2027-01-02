@@ -732,12 +732,14 @@ async function geminiTranscribe(env, c, file) {
       // level 0: full; 1: no thinkingConfig;
       // 2: minimal, no generationConfig at all.
       ...(level >= 2 ? {} : { generationConfig: { temperature: 0,
-        maxOutputTokens: 1024,
+        maxOutputTokens: 512,
         ...(level === 0 ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
     });
     const model = GEMINI_VOICE_MODEL;
     const startedAt = Date.now();
-    const deadline = startedAt + 50000; // app fetch has no timeout; Gemini slow
+    // No artificial cutoff (user-directed): Gemini finishes fully.
+    // 120s is only a hang safety so a dead request cannot wait forever.
+    const deadline = startedAt + 120000;
     {
       let level = geminiConfigLevel;
       let retried503 = false;
@@ -750,7 +752,7 @@ async function geminiTranscribe(env, c, file) {
               headers: { "Content-Type": "application/json",
                 "x-goog-api-key": c.geminiKey },
               body: makeBody(level) },
-            Math.max(3000, Math.min(45000, deadline - Date.now())));
+            Math.max(3000, deadline - Date.now()));
         } catch (e) {
           await noteGeminiError(env, "generate:" + model, 0,
             "timeout/network after " + (Date.now()-startedAt) + "ms: " + (e && e.message || e));
@@ -764,7 +766,7 @@ async function geminiTranscribe(env, c, file) {
             deadline - Date.now() > 10000) {
           retried503 = true;
           await res.text().catch(() => "");
-          await new Promise((r) => setTimeout(r, 1500));
+          await new Promise((r) => setTimeout(r, 500));
           continue; // one retry on 503 within budget
         }
         break;
@@ -791,9 +793,10 @@ async function geminiTranscribe(env, c, file) {
       }
       geminiConfigLevel = level;
       geminiLastError = null;
+      // Fire-and-forget: do not make the user wait for KV cleanup.
       try {
         if (env.COREX_MEMORY)
-          await env.COREX_MEMORY.delete("gemini:lastError");
+          env.COREX_MEMORY.delete("gemini:lastError").catch(() => {});
       } catch {}
       return { text, language: scriptLanguage(text), provider: "gemini", model };
     }
@@ -1011,7 +1014,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 20,
+          whisperModels: c.whisperModels, voiceTranscribe: 21,
           whisperFallback: whisperFallbackEnabled(env),
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiLastError: kvErr || null,
