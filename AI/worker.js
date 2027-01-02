@@ -736,9 +736,11 @@ async function geminiTranscribe(env, c, file) {
         ...(level === 0 ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
     });
     const model = GEMINI_VOICE_MODEL;
-    const deadline = Date.now() + 30000;
+    const startedAt = Date.now();
+    const deadline = startedAt + 50000; // app fetch has no timeout; Gemini slow
     {
       let level = geminiConfigLevel;
+      let retried503 = false;
       let res = null;
       for (;;) {
         try {
@@ -748,15 +750,22 @@ async function geminiTranscribe(env, c, file) {
               headers: { "Content-Type": "application/json",
                 "x-goog-api-key": c.geminiKey },
               body: makeBody(level) },
-            Math.max(3000, Math.min(25000, deadline - Date.now())));
+            Math.max(3000, Math.min(45000, deadline - Date.now())));
         } catch (e) {
           await noteGeminiError(env, "generate:" + model, 0,
-            "timeout/network: " + (e && e.message || e));
+            "timeout/network after " + (Date.now()-startedAt) + "ms: " + (e && e.message || e));
           res = null; break;
         }
         if (res.status === 400 && level < 2) {
           await res.text().catch(() => "");
           level++; continue; // stripped config, same model
+        }
+        if (res.status === 503 && !retried503 &&
+            deadline - Date.now() > 10000) {
+          retried503 = true;
+          await res.text().catch(() => "");
+          await new Promise((r) => setTimeout(r, 1500));
+          continue; // one retry on 503 within budget
         }
         break;
       }
@@ -1002,7 +1011,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 19,
+          whisperModels: c.whisperModels, voiceTranscribe: 20,
           whisperFallback: whisperFallbackEnabled(env),
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiLastError: kvErr || null,
