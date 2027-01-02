@@ -717,6 +717,12 @@ function rankGemini(name) {
   if (/preview|exp|thinking/.test(n)) score -= 30;
   return score;
 }
+async function fetchWithTimeout(url, opts, ms) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); }
+  finally { clearTimeout(timer); }
+}
 async function discoverGeminiModels(env, c) {
   if (geminiDiscovered) return geminiDiscovered;
   try {
@@ -727,9 +733,9 @@ async function discoverGeminiModels(env, c) {
     }
   } catch {}
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
-      { headers: { "x-goog-api-key": c.geminiKey } });
+      { headers: { "x-goog-api-key": c.geminiKey } }, 8000);
     if (!res.ok) {
       const t = await res.text().catch(() => "");
       geminiLastError = { stage: "list", status: res.status,
@@ -782,41 +788,65 @@ async function geminiTranscribe(env, c, file) {
       bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
     const mime = file.type && file.type.startsWith("audio/")
       ? file.type : "audio/mp4";
-    const body = JSON.stringify({
+    const audioData = btoa(bin);
+    const makeBody = (withThinkingOff) => JSON.stringify({
       contents: [{ parts: [
         { text: "Transcribe this audio exactly as spoken. Write it in the spoken language's own script (Bengali speech in Bengali script, Hindi in Devanagari, Urdu in Urdu script, English in English). Do not translate. Output only the transcript, nothing else. If there is no speech, output nothing." },
-        { inlineData: { mimeType: mime, data: btoa(bin) } },
+        { inlineData: { mimeType: mime, data: audioData } },
       ] }],
-      generationConfig: { temperature: 0 },
+      generationConfig: { temperature: 0, maxOutputTokens: 1024,
+        ...(withThinkingOff
+          ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
     });
     // Discovered models for this key first, static chain as backup.
     const discovered = await discoverGeminiModels(env, c);
     const chain = dedupe([geminiWorkingModel,
       ...(discovered || []), ...c.geminiModels]);
-    for (const model of chain) {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        { method: "POST",
-          headers: { "Content-Type": "application/json",
-            "x-goog-api-key": c.geminiKey },
-          body });
+    // At most 2 models, 15s each, then Whisper — total stays well
+    // under the app timeout. Timeout/429/auth stops immediately.
+    for (const model of chain.slice(0, 2)) {
+      let res, withThinkingOff = true;
+      for (;;) {
+        try {
+          res = await fetchWithTimeout(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+            { method: "POST",
+              headers: { "Content-Type": "application/json",
+                "x-goog-api-key": c.geminiKey },
+              body: makeBody(withThinkingOff) }, 15000);
+        } catch (e) {
+          await noteGeminiError(env, "generate:" + model, 0,
+            "timeout/network: " + (e && e.message || e));
+          return null; // fall back to Whisper quickly
+        }
+        if (res.status === 400 && withThinkingOff) {
+          const t = await res.clone().text().catch(() => "");
+          if (/thinking/i.test(t)) { withThinkingOff = false; continue; }
+        }
+        break;
+      }
       if (!res.ok) {
         const t = await res.text().catch(() => "");
         await noteGeminiError(env, "generate:" + model, res.status, t);
         if (res.status === 404) {
           if (geminiWorkingModel === model) geminiWorkingModel = null;
-          continue; // model not available for this key: try next
+          continue;
         }
-        return null; // 429/auth/etc: stop, use Whisper
+        return null;
       }
       const data = await res.json().catch(() => ({}));
-      const text = (data.candidates?.[0]?.content?.parts || [])
+      const cand = data.candidates?.[0];
+      const text = (cand?.content?.parts || [])
+        .filter((x) => !x.thought)
         .map((x) => x.text || "").join("").trim()
         .replace(/^```[a-z]*\n?|```$/g, "").trim();
       if (!text || looksRomanBengali(text)) {
+        const reason = data.promptFeedback?.blockReason ||
+          cand?.finishReason || "unknown";
         await noteGeminiError(env, "generate:" + model, 200,
-          text ? "romanized Bengali output" : "empty output");
-        return null;
+          (text ? "romanized Bengali output" : "empty output") +
+          " finishReason=" + reason);
+        continue; // try next model once, then Whisper
       }
       geminiWorkingModel = model;
       geminiLastError = null;
@@ -1013,7 +1043,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 12,
+          whisperModels: c.whisperModels, voiceTranscribe: 13,
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
           geminiDiscoveredModels: geminiDiscovered,
