@@ -718,11 +718,11 @@ function scriptLanguage(text) {
 function rankGemini(name) {
   const n = name.toLowerCase();
   if (/embedding|imagen|veo|tts|aqa|learnlm/.test(n)) return -1;
+  if (n.includes("lite")) return -1; // user-directed: no Lite models at all
   const ver = parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
   let score = ver * 10;
-  // Voice wants speed: flash-lite first, then flash, then pro.
-  if (n.includes("flash") && n.includes("lite")) score += 115;
-  else if (n.includes("flash")) score += 100;
+  // Flash first, then pro. Lite excluded above.
+  if (n.includes("flash")) score += 100;
   else if (n.includes("pro")) score += 60;
   else return -1;
   if (/preview|exp|thinking/.test(n)) score -= 30;
@@ -738,7 +738,7 @@ async function discoverGeminiModels(env, c) {
   if (geminiDiscovered) return geminiDiscovered;
   try {
     const cached = env.COREX_MEMORY &&
-      await env.COREX_MEMORY.get("gemini:models:v2", "json");
+      await env.COREX_MEMORY.get("gemini:models:v3", "json");
     if (Array.isArray(cached) && cached.length) {
       geminiDiscovered = cached; return cached;
     }
@@ -769,7 +769,7 @@ async function discoverGeminiModels(env, c) {
     geminiDiscovered = dedupe(names).slice(0, 8);
     try {
       if (env.COREX_MEMORY) await env.COREX_MEMORY.put(
-        "gemini:models:v2", JSON.stringify(geminiDiscovered),
+        "gemini:models:v3", JSON.stringify(geminiDiscovered),
         { expirationTtl: 86400 });
     } catch {}
     return geminiDiscovered;
@@ -813,6 +813,7 @@ async function geminiTranscribe(env, c, file) {
     });
     const discovered = await discoverGeminiModels(env, c);
     let chain = dedupe([...(discovered || []), ...c.geminiModels])
+      .filter((m) => rankGemini(m) >= 0)
       .sort((a, b) => rankGemini(b) - rankGemini(a));
     // Known-working model first, cooled-down bad models last.
     chain.sort((a, b) =>
@@ -1102,7 +1103,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 17,
+          whisperModels: c.whisperModels, voiceTranscribe: 18,
           whisperFallback: whisperFallbackEnabled(env),
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
