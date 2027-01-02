@@ -41,6 +41,8 @@ const WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo",
 const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite",
   "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"];
 let geminiWorkingModel = null; // in-isolate cache of last model that worked
+let geminiDiscovered = null; // in-isolate cache of models list for this key
+let geminiLastError = null; // last Gemini error, for /api/health diagnosis
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
 function geminiChain(env) {
   return dedupe([env.GEMINI_MODEL, ...GEMINI_MODELS]);
@@ -686,7 +688,7 @@ async function correctBengali(env, c, text, altText) {
 }
 
 
-// Gemini voice transcription (v10, model chain v11): user approved
+// Gemini voice transcription (v10, chain v11, discovery v12): user approved
 // using Gemini's free tier for voice. When GEMINI_API_KEY is set,
 // Gemini hears the audio first (strong Bengali), best model first;
 // a 404 (model not available for this key/project) tries the next
@@ -699,7 +701,79 @@ function scriptLanguage(text) {
     if (info.re.test(text)) return code;
   return "en";
 }
-async function geminiTranscribe(c, file) {
+// Discover which models this key can actually use. Static names
+// 404'd for the user's project, so ask the API: GET /v1beta/models
+// with the key header, keep generateContent models, rank flash
+// (stable, newest) first. Cached in isolate + KV (1 day).
+function rankGemini(name) {
+  const n = name.toLowerCase();
+  if (/embedding|imagen|veo|tts|aqa|learnlm/.test(n)) return -1;
+  const ver = parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+  let score = ver * 10;
+  if (n.includes("flash") && !n.includes("lite")) score += 100;
+  else if (n.includes("flash")) score += 80;
+  else if (n.includes("pro")) score += 60;
+  else return -1;
+  if (/preview|exp|thinking/.test(n)) score -= 30;
+  return score;
+}
+async function discoverGeminiModels(env, c) {
+  if (geminiDiscovered) return geminiDiscovered;
+  try {
+    const cached = env.COREX_MEMORY &&
+      await env.COREX_MEMORY.get("gemini:models:v1", "json");
+    if (Array.isArray(cached) && cached.length) {
+      geminiDiscovered = cached; return cached;
+    }
+  } catch {}
+  try {
+    const res = await fetch(
+      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+      { headers: { "x-goog-api-key": c.geminiKey } });
+    if (!res.ok) {
+      const t = await res.text().catch(() => "");
+      geminiLastError = { stage: "list", status: res.status,
+        message: t.slice(0, 300), at: new Date().toISOString() };
+      return null;
+    }
+    const data = await res.json().catch(() => ({}));
+    const names = (data.models || [])
+      .filter((m) => (m.supportedGenerationMethods || [])
+        .includes("generateContent"))
+      .map((m) => String(m.name || "").replace(/^models\//, ""))
+      .filter((n) => rankGemini(n) >= 0)
+      .sort((a, b) => rankGemini(b) - rankGemini(a));
+    if (!names.length) {
+      geminiLastError = { stage: "list", status: 200,
+        message: "No generateContent flash/pro models for this key",
+        at: new Date().toISOString() };
+      return null;
+    }
+    geminiDiscovered = dedupe(names).slice(0, 8);
+    try {
+      if (env.COREX_MEMORY) await env.COREX_MEMORY.put(
+        "gemini:models:v1", JSON.stringify(geminiDiscovered),
+        { expirationTtl: 86400 });
+    } catch {}
+    return geminiDiscovered;
+  } catch (e) {
+    geminiLastError = { stage: "list", status: 0,
+      message: String(e && e.message || e).slice(0, 300),
+      at: new Date().toISOString() };
+    return null;
+  }
+}
+async function noteGeminiError(env, stage, status, message) {
+  geminiLastError = { stage, status,
+    message: String(message || "").slice(0, 300),
+    at: new Date().toISOString() };
+  try {
+    if (env.COREX_MEMORY) await env.COREX_MEMORY.put(
+      "gemini:lastError", JSON.stringify(geminiLastError),
+      { expirationTtl: 604800 });
+  } catch {}
+}
+async function geminiTranscribe(env, c, file) {
   if (!c.geminiKey || file.size > 15 * 1024 * 1024) return null;
   try {
     const buf = new Uint8Array(await file.arrayBuffer());
@@ -715,8 +789,10 @@ async function geminiTranscribe(c, file) {
       ] }],
       generationConfig: { temperature: 0 },
     });
-    // Cached working model first, then the chain in order.
-    const chain = dedupe([geminiWorkingModel, ...c.geminiModels]);
+    // Discovered models for this key first, static chain as backup.
+    const discovered = await discoverGeminiModels(env, c);
+    const chain = dedupe([geminiWorkingModel,
+      ...(discovered || []), ...c.geminiModels]);
     for (const model of chain) {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
@@ -724,21 +800,40 @@ async function geminiTranscribe(c, file) {
           headers: { "Content-Type": "application/json",
             "x-goog-api-key": c.geminiKey },
           body });
-      if (res.status === 404) {
-        if (geminiWorkingModel === model) geminiWorkingModel = null;
-        continue; // model not available for this key: try next
+      if (!res.ok) {
+        const t = await res.text().catch(() => "");
+        await noteGeminiError(env, "generate:" + model, res.status, t);
+        if (res.status === 404) {
+          if (geminiWorkingModel === model) geminiWorkingModel = null;
+          continue; // model not available for this key: try next
+        }
+        return null; // 429/auth/etc: stop, use Whisper
       }
-      if (!res.ok) return null; // 429/auth/etc: stop, use Whisper
       const data = await res.json().catch(() => ({}));
       const text = (data.candidates?.[0]?.content?.parts || [])
         .map((x) => x.text || "").join("").trim()
         .replace(/^```[a-z]*\n?|```$/g, "").trim();
-      if (!text || looksRomanBengali(text)) return null;
+      if (!text || looksRomanBengali(text)) {
+        await noteGeminiError(env, "generate:" + model, 200,
+          text ? "romanized Bengali output" : "empty output");
+        return null;
+      }
       geminiWorkingModel = model;
+      geminiLastError = null;
+      try {
+        if (env.COREX_MEMORY) {
+          await env.COREX_MEMORY.put("gemini:workingModel", model,
+            { expirationTtl: 604800 });
+          await env.COREX_MEMORY.delete("gemini:lastError");
+        }
+      } catch {}
       return { text, language: scriptLanguage(text) };
     }
     return null;
-  } catch { return null; }
+  } catch (e) {
+    await noteGeminiError(env, "exception", 0, e && e.message || e);
+    return null;
+  }
 }
 
 async function handleTranscribe(request, env, c) {
@@ -752,7 +847,7 @@ async function handleTranscribe(request, env, c) {
   const file = form.get("file");
   if (!file || typeof file === "string" || file.size === 0)
     return fail(400, "No voice recording was sent.");
-  const gem = await geminiTranscribe(c, file);
+  const gem = await geminiTranscribe(env, c, file);
   if (gem) return json(200, gem);
   if (!c.groqKey) return fail(502,
     "Voice analysis is unavailable right now. Please try again.");
@@ -906,19 +1001,29 @@ export default {
           `<p style="color:#aaa">Model: ${c.model} &middot; Memory: unlimited ` +
           `&middot; Tokens: no backend cap</p></body></html>`,
           { headers: { "Content-Type": "text/html; charset=utf-8", ...CORS } });
-      if ((url.pathname === "/api/health" || url.pathname === "/healthz"))
+      if ((url.pathname === "/api/health" || url.pathname === "/healthz")) {
+        let kvErr = geminiLastError, kvWork = geminiWorkingModel;
+        try {
+          if (env.COREX_MEMORY) {
+            if (!kvErr) kvErr = await env.COREX_MEMORY.get("gemini:lastError", "json");
+            if (!kvWork) kvWork = await env.COREX_MEMORY.get("gemini:workingModel");
+          }
+        } catch {}
         return json(200, { ok: true, service: "CoreX AI backend",
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 11,
+          whisperModels: c.whisperModels, voiceTranscribe: 12,
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
-          geminiWorkingModel,
+          geminiDiscoveredModels: geminiDiscovered,
+          geminiWorkingModel: kvWork || null,
+          geminiLastError: kvErr || null,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
           authRequired: c.requireAuth, firebaseProject: c.firebaseProject });
+      }
       if (url.pathname === "/api/chat" && request.method === "POST")
         return handleChat(request, env, ctx, c);
       if (url.pathname === "/api/transcribe" && request.method === "POST")
