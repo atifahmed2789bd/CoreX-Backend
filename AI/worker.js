@@ -50,7 +50,9 @@ const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite",
 let geminiWorkingModel = null; // in-isolate cache of last model that worked
 let geminiDiscovered = null; // in-isolate cache of models list for this key
 let geminiLastError = null; // last Gemini error, for /api/health diagnosis
-let lastTranscribe = null; // {provider, model, ms, at} for /api/health
+let lastTranscribe = null;
+const geminiConfigLevel = {}; // model -> config variant that worked (0 full,1 no-thinking,2 minimal)
+const geminiBadUntil = {}; // model -> cooldown expiry after 400/404 // {provider, model, ms, at} for /api/health
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
 function geminiChain(env) {
   return dedupe([env.GEMINI_MODEL, ...GEMINI_MODELS]);
@@ -798,23 +800,34 @@ async function geminiTranscribe(env, c, file) {
     const mime = file.type && file.type.startsWith("audio/")
       ? file.type : "audio/mp4";
     const audioData = btoa(bin);
-    const makeBody = (withThinkingOff) => JSON.stringify({
+    const makeBody = (level) => JSON.stringify({
       contents: [{ parts: [
         { text: "Transcribe in the spoken language. Output only the transcript." },
         { inlineData: { mimeType: mime, data: audioData } },
       ] }],
-      generationConfig: { temperature: 0, maxOutputTokens: 1024,
-        ...(withThinkingOff
-          ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
+      // level 0: full; 1: no thinkingConfig (Flash-Lite 400s on it);
+      // 2: minimal, no generationConfig at all.
+      ...(level >= 2 ? {} : { generationConfig: { temperature: 0,
+        maxOutputTokens: 1024,
+        ...(level === 0 ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
     });
-    // Discovered models for this key first, static chain as backup.
     const discovered = await discoverGeminiModels(env, c);
-    const chain = dedupe([...(discovered || []), ...c.geminiModels])
+    let chain = dedupe([...(discovered || []), ...c.geminiModels])
       .sort((a, b) => rankGemini(b) - rankGemini(a));
-    // At most 2 models, 25s each: Gemini gets time to finish
-    // fully (user-directed); Whisper only after Gemini fails.
-    for (const model of chain.slice(0, 2)) {
-      let res, withThinkingOff = true;
+    // Known-working model first, cooled-down bad models last.
+    chain.sort((a, b) =>
+      ((geminiBadUntil[a] || 0) > Date.now() ? 1 : 0) -
+      ((geminiBadUntil[b] || 0) > Date.now() ? 1 : 0));
+    if (geminiWorkingModel && chain.includes(geminiWorkingModel))
+      chain = [geminiWorkingModel, ...chain.filter((m) => m !== geminiWorkingModel)];
+    // Up to 6 models; 400/404/empty are model-specific, keep going
+    // until a working model (e.g. 3.8 Flash) is reached. Stop only
+    // on 429/auth or when the overall ~55s budget runs out.
+    const deadline = Date.now() + 55000;
+    for (const model of chain.slice(0, 6)) {
+      if (Date.now() > deadline - 3000) break;
+      let level = geminiConfigLevel[model] ?? 0;
+      let res = null;
       for (;;) {
         try {
           res = await fetchWithTimeout(
@@ -822,26 +835,29 @@ async function geminiTranscribe(env, c, file) {
             { method: "POST",
               headers: { "Content-Type": "application/json",
                 "x-goog-api-key": c.geminiKey },
-              body: makeBody(withThinkingOff) }, 25000);
+              body: makeBody(level) },
+            Math.max(3000, Math.min(25000, deadline - Date.now())));
         } catch (e) {
           await noteGeminiError(env, "generate:" + model, 0,
             "timeout/network: " + (e && e.message || e));
-          return null; // fall back to Whisper quickly
+          res = null; break;
         }
-        if (res.status === 400 && withThinkingOff) {
-          const t = await res.clone().text().catch(() => "");
-          if (/thinking/i.test(t)) { withThinkingOff = false; continue; }
+        if (res.status === 400 && level < 2) {
+          await res.text().catch(() => "");
+          level++; continue; // stripped config, same model
         }
         break;
       }
+      if (!res) continue; // timeout/network: try next if budget left
       if (!res.ok) {
         const t = await res.text().catch(() => "");
         await noteGeminiError(env, "generate:" + model, res.status, t);
-        if (res.status === 404) {
+        if (res.status === 400 || res.status === 404) {
+          geminiBadUntil[model] = Date.now() + 600000;
           if (geminiWorkingModel === model) geminiWorkingModel = null;
           continue;
         }
-        return null;
+        return null; // 429/auth/5xx: stop chain
       }
       const data = await res.json().catch(() => ({}));
       const cand = data.candidates?.[0];
@@ -855,9 +871,11 @@ async function geminiTranscribe(env, c, file) {
         await noteGeminiError(env, "generate:" + model, 200,
           (text ? "romanized Bengali output" : "empty output") +
           " finishReason=" + reason);
-        continue; // try next model once, then Whisper
+        continue;
       }
       geminiWorkingModel = model;
+      geminiConfigLevel[model] = level;
+      delete geminiBadUntil[model];
       geminiLastError = null;
       try {
         if (env.COREX_MEMORY) {
@@ -1084,7 +1102,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 16,
+          whisperModels: c.whisperModels, voiceTranscribe: 17,
           whisperFallback: whisperFallbackEnabled(env),
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
