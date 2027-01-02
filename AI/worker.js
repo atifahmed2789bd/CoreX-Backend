@@ -35,6 +35,13 @@ const VISION_MODELS = ["qwen/qwen3.8-27b",
 // turbo is faster but weaker on Bengali; distil is English-only.
 const WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo",
   "distil-whisper-large-v3-en"]; // last one is English-only: final fallback
+// Temporarily disabled (2027-01-02, user-directed): Gemini-only
+// voice test. Whisper code below stays intact; set true (or env
+// WHISPER_FALLBACK_ENABLED=true) to re-enable the fallback.
+const WHISPER_FALLBACK_ENABLED = false;
+const whisperFallbackEnabled = (env) =>
+  String(env.WHISPER_FALLBACK_ENABLED ?? WHISPER_FALLBACK_ENABLED)
+    .toLowerCase() === "true";
 // Gemini voice models, best first. A model name can 404 for a
 // given key/project (not enabled there), so transcribe tries the
 // next one on 404 instead of giving up to Whisper immediately.
@@ -899,6 +906,8 @@ async function handleTranscribe(request, env, ctx, c) {
     const gem = await geminiTranscribe(env, c, file).catch(() => null);
     if (gem && gem.text && !looksRomanBengali(gem.text)) return finish(gem);
   }
+  if (!whisperFallbackEnabled(env)) return fail(502,
+    "Gemini voice is unavailable right now. Its free limit may be finished for today. Please try again later.");
   if (!c.groqKey) return fail(502,
     "Voice analysis is unavailable right now. Please try again.");
   const wh = await whisperTranscribe(env, c, file).catch(() => null);
@@ -1075,7 +1084,8 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 15,
+          whisperModels: c.whisperModels, voiceTranscribe: 16,
+          whisperFallback: whisperFallbackEnabled(env),
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
           geminiDiscoveredModels: geminiDiscovered,
