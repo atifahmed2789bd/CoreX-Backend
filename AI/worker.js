@@ -43,6 +43,7 @@ const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite",
 let geminiWorkingModel = null; // in-isolate cache of last model that worked
 let geminiDiscovered = null; // in-isolate cache of models list for this key
 let geminiLastError = null; // last Gemini error, for /api/health diagnosis
+let lastTranscribe = null; // {provider, model, ms, at} for /api/health
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
 function geminiChain(env) {
   return dedupe([env.GEMINI_MODEL, ...GEMINI_MODELS]);
@@ -674,7 +675,7 @@ async function correctBengali(env, c, text, altText) {
     const raw = await groqChat({ ...c, temperature: 0 }, system,
       [{ role: "user", text: userText }], null, false, null,
       { env, maxTokens: Math.min(600, Math.max(100, refLen * 2)),
-        chain: dedupe(["openai/gpt-oss-120b", "openai/gpt-oss-20b",
+        chain: dedupe(["openai/gpt-oss-20b", "openai/gpt-oss-120b",
           "llama-3.1-8b-instant", ...c.models]) });
     const fixed = String(raw || "").trim()
       .replace(/^```[a-z]*\n?|```$/g, "")
@@ -710,8 +711,9 @@ function rankGemini(name) {
   if (/embedding|imagen|veo|tts|aqa|learnlm/.test(n)) return -1;
   const ver = parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
   let score = ver * 10;
-  if (n.includes("flash") && !n.includes("lite")) score += 100;
-  else if (n.includes("flash")) score += 80;
+  // Voice wants speed: flash-lite first, then flash, then pro.
+  if (n.includes("flash") && n.includes("lite")) score += 115;
+  else if (n.includes("flash")) score += 100;
   else if (n.includes("pro")) score += 60;
   else return -1;
   if (/preview|exp|thinking/.test(n)) score -= 30;
@@ -727,7 +729,7 @@ async function discoverGeminiModels(env, c) {
   if (geminiDiscovered) return geminiDiscovered;
   try {
     const cached = env.COREX_MEMORY &&
-      await env.COREX_MEMORY.get("gemini:models:v1", "json");
+      await env.COREX_MEMORY.get("gemini:models:v2", "json");
     if (Array.isArray(cached) && cached.length) {
       geminiDiscovered = cached; return cached;
     }
@@ -758,7 +760,7 @@ async function discoverGeminiModels(env, c) {
     geminiDiscovered = dedupe(names).slice(0, 8);
     try {
       if (env.COREX_MEMORY) await env.COREX_MEMORY.put(
-        "gemini:models:v1", JSON.stringify(geminiDiscovered),
+        "gemini:models:v2", JSON.stringify(geminiDiscovered),
         { expirationTtl: 86400 });
     } catch {}
     return geminiDiscovered;
@@ -791,7 +793,7 @@ async function geminiTranscribe(env, c, file) {
     const audioData = btoa(bin);
     const makeBody = (withThinkingOff) => JSON.stringify({
       contents: [{ parts: [
-        { text: "Transcribe this audio exactly as spoken. Write it in the spoken language's own script (Bengali speech in Bengali script, Hindi in Devanagari, Urdu in Urdu script, English in English). Do not translate. Output only the transcript, nothing else. If there is no speech, output nothing." },
+        { text: "Transcribe exactly as spoken, in the spoken language's own script (Bengali in Bengali script). No translation. Output only the transcript." },
         { inlineData: { mimeType: mime, data: audioData } },
       ] }],
       generationConfig: { temperature: 0, maxOutputTokens: 1024,
@@ -800,10 +802,10 @@ async function geminiTranscribe(env, c, file) {
     });
     // Discovered models for this key first, static chain as backup.
     const discovered = await discoverGeminiModels(env, c);
-    const chain = dedupe([geminiWorkingModel,
-      ...(discovered || []), ...c.geminiModels]);
-    // At most 2 models, 15s each, then Whisper — total stays well
-    // under the app timeout. Timeout/429/auth stops immediately.
+    const chain = dedupe([...(discovered || []), ...c.geminiModels])
+      .sort((a, b) => rankGemini(b) - rankGemini(a));
+    // At most 2 models, 25s each: Gemini gets time to finish
+    // fully (user-directed); Whisper only after Gemini fails.
     for (const model of chain.slice(0, 2)) {
       let res, withThinkingOff = true;
       for (;;) {
@@ -813,7 +815,7 @@ async function geminiTranscribe(env, c, file) {
             { method: "POST",
               headers: { "Content-Type": "application/json",
                 "x-goog-api-key": c.geminiKey },
-              body: makeBody(withThinkingOff) }, 15000);
+              body: makeBody(withThinkingOff) }, 25000);
         } catch (e) {
           await noteGeminiError(env, "generate:" + model, 0,
             "timeout/network: " + (e && e.message || e));
@@ -857,7 +859,7 @@ async function geminiTranscribe(env, c, file) {
           await env.COREX_MEMORY.delete("gemini:lastError");
         }
       } catch {}
-      return { text, language: scriptLanguage(text) };
+      return { text, language: scriptLanguage(text), provider: "gemini", model };
     }
     return null;
   } catch (e) {
@@ -866,7 +868,7 @@ async function geminiTranscribe(env, c, file) {
   }
 }
 
-async function handleTranscribe(request, env, c) {
+async function handleTranscribe(request, env, ctx, c) {
   const user = await authenticate(request, env, c);
   if (!user) return fail(401, "Your login has expired. Please log in again and try.");
   if (!c.groqKey && !c.geminiKey) return fail(500,
@@ -877,141 +879,169 @@ async function handleTranscribe(request, env, c) {
   const file = form.get("file");
   if (!file || typeof file === "string" || file.size === 0)
     return fail(400, "No voice recording was sent.");
-  const gem = await geminiTranscribe(env, c, file);
-  if (gem) return json(200, gem);
+  // Order (v14, user-directed): Gemini first and it completes
+  // fully — no race. Whisper only if Gemini cannot (failure,
+  // 429/token exhausted, empty, romanized). Gemini is the
+  // accurate one; Whisper is only the safety net.
+  const started = Date.now();
+  const finish = (r) => {
+    lastTranscribe = { provider: r.provider || "unknown",
+      model: r.model || null, ms: Date.now() - started,
+      at: new Date().toISOString() };
+    try {
+      if (env.COREX_MEMORY && ctx) ctx.waitUntil(env.COREX_MEMORY.put(
+        "voice:lastTranscribe", JSON.stringify(lastTranscribe),
+        { expirationTtl: 604800 }));
+    } catch {}
+    return json(200, { text: r.text, language: r.language });
+  };
+  if (c.geminiKey) {
+    const gem = await geminiTranscribe(env, c, file).catch(() => null);
+    if (gem && gem.text && !looksRomanBengali(gem.text)) return finish(gem);
+  }
   if (!c.groqKey) return fail(502,
     "Voice analysis is unavailable right now. Please try again.");
-  const ordered = await orderByCooldown(env, c.whisperModels);
-  // One transcription attempt. First pass: forceLang=null and no
-  // prompt, so language detection is unbiased. A retry passes the
-  // detected language plus a prompt in that language's own script.
-  async function transcribeOnce(model, forceLang) {
-    const out = new FormData();
-    out.append("file", file, file.name || "voice.m4a");
-    out.append("model", model);
-    out.append("response_format", "verbose_json");
-    out.append("temperature", "0");
-    if (forceLang) {
-      out.append("language", forceLang);
-      const info = LANG_SCRIPTS[forceLang];
-      if (info && !model.includes("distil")) out.append("prompt", info.prompt);
-    }
-    let res;
-    try {
-      res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${c.groqKey}` }, body: out });
-    } catch {
-      return { ok: false, status: 502, fallback: true,
-        message: "Could not reach Groq for voice analysis. Please try again." };
-    }
-    if (res.ok) {
-      const data = await res.json().catch(() => ({}));
-      // Confidence: duration-weighted avg_logprob of segments,
-      // penalised by no_speech_prob. Higher (closer to 0) is better.
-      let score = null, wsum = 0, acc = 0;
-      for (const seg of (Array.isArray(data.segments) ? data.segments : [])) {
-        const dur = Math.max(0.1, (seg.end || 0) - (seg.start || 0));
-        if (typeof seg.avg_logprob === "number") {
-          acc += dur * (seg.avg_logprob -
-            0.5 * (typeof seg.no_speech_prob === "number" ? seg.no_speech_prob : 0));
-          wsum += dur;
-        }
-      }
-      if (wsum > 0) score = acc / wsum;
-      return { ok: true, text: (data.text || "").trim(), score,
-        language: String(data.language || "").toLowerCase() };
-    }
-    const errBody = await res.text();
-    const [status, message] = groqError(res.status, errBody);
-    const fallback = !(res.status === 401 || res.status === 403) &&
-      (res.status === 429 || res.status === 413 ||
-       res.status >= 500 || isModelError(res.status, errBody));
-    return { ok: false, status, message, fallback,
-      auth: res.status === 401 || res.status === 403 };
+  const wh = await whisperTranscribe(env, c, file).catch(() => null);
+  if (wh && wh.text) return finish(wh);
+  if (wh && wh.error) return fail(wh.error[0], wh.error[1]);
+  return fail(502,
+    "Voice analysis is unavailable right now. Please try again.");
+}
+
+async function whisperTranscribe(env, c, file) {
+const ordered = await orderByCooldown(env, c.whisperModels);
+// One transcription attempt. First pass: forceLang=null and no
+// prompt, so language detection is unbiased. A retry passes the
+// detected language plus a prompt in that language's own script.
+async function transcribeOnce(model, forceLang) {
+  const out = new FormData();
+  out.append("file", file, file.name || "voice.m4a");
+  out.append("model", model);
+  out.append("response_format", "verbose_json");
+  out.append("temperature", "0");
+  if (forceLang) {
+    out.append("language", forceLang);
+    const info = LANG_SCRIPTS[forceLang];
+    if (info && !model.includes("distil")) out.append("prompt", info.prompt);
   }
-  let lastErr = null;
-  for (const model of ordered) {
-    const r = await transcribeOnce(model, null);
-    if (r.ok) {
-      if (!r.text) return fail(422,
-        "No speech was found in the recording. Please speak clearly and try again.");
-      const code = langCodeOf(r.language);
-      const info = LANG_SCRIPTS[code];
-      // Retry in the spoken language's own script when the text
-      // came back romanized: either the detected language uses a
-      // non-Latin script that is missing, or it was misreported
-      // as English while the words are romanized Bengali.
-      let retryLang = null;
-      if (info && !info.re.test(r.text)) retryLang = code;
-      else if ((!info || code === "en" || code === "english") &&
-               looksRomanBengali(r.text)) retryLang = "bn";
-      // Bengali path, kept simple (v7): one forced-Bengali retry
-      // on the same model with the short script-anchor prompt.
-      // The v6 dual-model confidence pick and rich vocabulary
-      // prompt made Bengali worse, so they are gone. Retry is
-      // taken when it returns Bengali script; otherwise the
-      // first-pass text is kept.
-      const bnLowConf = code === "bn" && LANG_SCRIPTS.bn.re.test(r.text) &&
-        (r.score === null || r.score < -0.65);
-      if ((retryLang === "bn" || bnLowConf) && !model.includes("distil")) {
-        const retry = await transcribeOnce(model, "bn");
-        if (retry.ok && retry.text && LANG_SCRIPTS.bn.re.test(retry.text) &&
-            retry.text.length <= Math.max(r.text.length * 4 + 40, 200)) {
-          // Both passes Bengali script: keep the more confident
-          // one, then run the correction pass on it. Still low
-          // confidence (v9): one extra turbo transcription as a
-          // second candidate for the same correction call.
-          const firstBn = LANG_SCRIPTS.bn.re.test(r.text);
-          const useFirst = firstBn && (r.score ?? -9) > (retry.score ?? -9);
-          const best = useFirst ? r.text : retry.text;
-          const bestScore = useFirst ? r.score : retry.score;
-          let alt = null;
-          if ((bestScore === null || bestScore < -0.65) &&
-              model === "whisper-large-v3") {
-            const t = await transcribeOnce("whisper-large-v3-turbo", "bn")
-              .catch(() => null);
-            if (t && t.ok && t.text && LANG_SCRIPTS.bn.re.test(t.text) &&
-                t.text.length <= Math.max(best.length * 4 + 40, 200))
-              alt = t.text;
-          }
-          return json(200, { text: await correctBengali(env, c, best, alt),
-            language: "bn" });
-        }
-        if (!retry.ok && retry.fallback && !retry.auth &&
-            !LANG_SCRIPTS.bn.re.test(r.text)) {
-          lastErr = [retry.status, retry.message];
-          await markCooldown(env, model,
-            retry.status === 429 ? 3600_000 : 300_000);
-          continue; // next model in chain
-        }
-        // Retry failed or stayed romanized: keep first text below.
-      } else if (retryLang && !model.includes("distil")) {
-        const retry = await transcribeOnce(model, retryLang);
-        if (retry.ok && retry.text &&
-            LANG_SCRIPTS[retryLang].re.test(retry.text) &&
-            retry.text.length <= r.text.length * 4 + 40)
-          return json(200, { text: retry.text, language: retryLang });
-        if (!retry.ok && retry.fallback && !retry.auth) {
-          lastErr = [retry.status, retry.message];
-          await markCooldown(env, model,
-            retry.status === 429 ? 3600_000 : 300_000);
-          continue;
-        }
-      }
-      // Bengali script already (confident first pass, or retry
-      // failed): correction pass only. Other languages unchanged.
-      if (LANG_SCRIPTS.bn.re.test(r.text))
-        return json(200, { text: await correctBengali(env, c, r.text),
-          language: "bn" });
-      return json(200, { text: r.text, language: code || r.language });
-    }
-    if (r.auth || !r.fallback) return fail(r.status, r.message);
-    lastErr = [r.status, r.message];
-    await markCooldown(env, model, r.status === 429 ? 3600_000 : 300_000);
+  let res;
+  try {
+    res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${c.groqKey}` }, body: out });
+  } catch {
+    return { ok: false, status: 502, fallback: true,
+      message: "Could not reach Groq for voice analysis. Please try again." };
   }
-  return fail(lastErr?.[0] || 502,
-    lastErr?.[1] || "Voice analysis is unavailable right now. Please try again.");
+  if (res.ok) {
+    const data = await res.json().catch(() => ({}));
+    // Confidence: duration-weighted avg_logprob of segments,
+    // penalised by no_speech_prob. Higher (closer to 0) is better.
+    let score = null, wsum = 0, acc = 0;
+    for (const seg of (Array.isArray(data.segments) ? data.segments : [])) {
+      const dur = Math.max(0.1, (seg.end || 0) - (seg.start || 0));
+      if (typeof seg.avg_logprob === "number") {
+        acc += dur * (seg.avg_logprob -
+          0.5 * (typeof seg.no_speech_prob === "number" ? seg.no_speech_prob : 0));
+        wsum += dur;
+      }
+    }
+    if (wsum > 0) score = acc / wsum;
+    return { ok: true, text: (data.text || "").trim(), score,
+      language: String(data.language || "").toLowerCase() };
+  }
+  const errBody = await res.text();
+  const [status, message] = groqError(res.status, errBody);
+  const fallback = !(res.status === 401 || res.status === 403) &&
+    (res.status === 429 || res.status === 413 ||
+     res.status >= 500 || isModelError(res.status, errBody));
+  return { ok: false, status, message, fallback,
+    auth: res.status === 401 || res.status === 403 };
+}
+let lastErr = null;
+for (const model of ordered) {
+  const r = await transcribeOnce(model, null);
+  if (r.ok) {
+    if (!r.text) return { error: [422,
+      "No speech was found in the recording. Please speak clearly and try again."] };
+    const code = langCodeOf(r.language);
+    const info = LANG_SCRIPTS[code];
+    // Retry in the spoken language's own script when the text
+    // came back romanized: either the detected language uses a
+    // non-Latin script that is missing, or it was misreported
+    // as English while the words are romanized Bengali.
+    let retryLang = null;
+    if (info && !info.re.test(r.text)) retryLang = code;
+    else if ((!info || code === "en" || code === "english") &&
+             looksRomanBengali(r.text)) retryLang = "bn";
+    // Bengali path, kept simple (v7): one forced-Bengali retry
+    // on the same model with the short script-anchor prompt.
+    // The v6 dual-model confidence pick and rich vocabulary
+    // prompt made Bengali worse, so they are gone. Retry is
+    // taken when it returns Bengali script; otherwise the
+    // first-pass text is kept.
+    const bnLowConf = code === "bn" && LANG_SCRIPTS.bn.re.test(r.text) &&
+      (r.score === null || r.score < -0.65);
+    if ((retryLang === "bn" || bnLowConf) && !model.includes("distil")) {
+      const retry = await transcribeOnce(model, "bn");
+      if (retry.ok && retry.text && LANG_SCRIPTS.bn.re.test(retry.text) &&
+          retry.text.length <= Math.max(r.text.length * 4 + 40, 200)) {
+        // Both passes Bengali script: keep the more confident
+        // one, then run the correction pass on it. Still low
+        // confidence (v9): one extra turbo transcription as a
+        // second candidate for the same correction call.
+        const firstBn = LANG_SCRIPTS.bn.re.test(r.text);
+        const useFirst = firstBn && (r.score ?? -9) > (retry.score ?? -9);
+        const best = useFirst ? r.text : retry.text;
+        const bestScore = useFirst ? r.score : retry.score;
+        let alt = null;
+        if ((bestScore === null || bestScore < -0.65) &&
+            model === "whisper-large-v3") {
+          const t = await transcribeOnce("whisper-large-v3-turbo", "bn")
+            .catch(() => null);
+          if (t && t.ok && t.text && LANG_SCRIPTS.bn.re.test(t.text) &&
+              t.text.length <= Math.max(best.length * 4 + 40, 200))
+            alt = t.text;
+        }
+        return { text: await correctBengali(env, c, best, alt),
+          language: "bn", provider: "whisper", model };
+      }
+      if (!retry.ok && retry.fallback && !retry.auth &&
+          !LANG_SCRIPTS.bn.re.test(r.text)) {
+        lastErr = [retry.status, retry.message];
+        await markCooldown(env, model,
+          retry.status === 429 ? 3600_000 : 300_000);
+        continue; // next model in chain
+      }
+      // Retry failed or stayed romanized: keep first text below.
+    } else if (retryLang && !model.includes("distil")) {
+      const retry = await transcribeOnce(model, retryLang);
+      if (retry.ok && retry.text &&
+          LANG_SCRIPTS[retryLang].re.test(retry.text) &&
+          retry.text.length <= r.text.length * 4 + 40)
+        return { text: retry.text, language: retryLang,
+          provider: "whisper", model };
+      if (!retry.ok && retry.fallback && !retry.auth) {
+        lastErr = [retry.status, retry.message];
+        await markCooldown(env, model,
+          retry.status === 429 ? 3600_000 : 300_000);
+        continue;
+      }
+    }
+    // Bengali script already (confident first pass, or retry
+    // failed): correction pass only. Other languages unchanged.
+    if (LANG_SCRIPTS.bn.re.test(r.text))
+      return { text: await correctBengali(env, c, r.text),
+        language: "bn", provider: "whisper", model };
+    return { text: r.text, language: code || r.language,
+      provider: "whisper", model };
+  }
+  if (r.auth || !r.fallback) return { error: [r.status, r.message] };
+  lastErr = [r.status, r.message];
+  await markCooldown(env, model, r.status === 429 ? 3600_000 : 300_000);
+}
+return { error: [lastErr?.[0] || 502,
+  lastErr?.[1] || "Voice analysis is unavailable right now. Please try again."] };
 }
 
 export default {
@@ -1032,23 +1062,26 @@ export default {
           `&middot; Tokens: no backend cap</p></body></html>`,
           { headers: { "Content-Type": "text/html; charset=utf-8", ...CORS } });
       if ((url.pathname === "/api/health" || url.pathname === "/healthz")) {
-        let kvErr = geminiLastError, kvWork = geminiWorkingModel;
+        let kvErr = geminiLastError, kvWork = geminiWorkingModel,
+          kvLast = lastTranscribe;
         try {
           if (env.COREX_MEMORY) {
             if (!kvErr) kvErr = await env.COREX_MEMORY.get("gemini:lastError", "json");
             if (!kvWork) kvWork = await env.COREX_MEMORY.get("gemini:workingModel");
+            if (!kvLast) kvLast = await env.COREX_MEMORY.get("voice:lastTranscribe", "json");
           }
         } catch {}
         return json(200, { ok: true, service: "CoreX AI backend",
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 13,
+          whisperModels: c.whisperModels, voiceTranscribe: 14,
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
           geminiDiscoveredModels: geminiDiscovered,
           geminiWorkingModel: kvWork || null,
           geminiLastError: kvErr || null,
+          lastTranscribe: kvLast || null,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
@@ -1057,7 +1090,7 @@ export default {
       if (url.pathname === "/api/chat" && request.method === "POST")
         return handleChat(request, env, ctx, c);
       if (url.pathname === "/api/transcribe" && request.method === "POST")
-        return handleTranscribe(request, env, c);
+        return handleTranscribe(request, env, ctx, c);
       if (url.pathname === "/api/memory") {
         const user = await authenticate(request, env, c);
         if (!user) return fail(401, "Your login has expired. Please log in again and try.");
