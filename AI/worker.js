@@ -58,6 +58,8 @@ function cfg(env) {
     whisperModels = whisperChain(env);
   return {
     groqKey: (env.GROQ_API_KEY || "").trim(),
+    geminiKey: (env.GEMINI_API_KEY || "").trim(),
+    geminiModel: (env.GEMINI_MODEL || "gemini-2.5-flash").trim(),
     model: models[0], models,
     visionModel: visionModels[0], visionModels,
     whisperModel: whisperModels[0], whisperModels,
@@ -673,10 +675,53 @@ async function correctBengali(env, c, text, altText) {
   } catch { return text; }
 }
 
+
+// Gemini voice transcription (v10): user approved using Gemini's
+// free tier for voice. When GEMINI_API_KEY is set, Gemini hears the
+// audio first (strong Bengali); any failure, empty output, or a
+// romanized-Bengali result falls back to the Whisper chain below.
+// No Bengali correction pass on Gemini output — it is already
+// clean, and skipping it saves free quota.
+function scriptLanguage(text) {
+  for (const [code, info] of Object.entries(LANG_SCRIPTS))
+    if (info.re.test(text)) return code;
+  return "en";
+}
+async function geminiTranscribe(c, file) {
+  if (!c.geminiKey || file.size > 15 * 1024 * 1024) return null;
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i += 0x8000)
+      bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    const mime = file.type && file.type.startsWith("audio/")
+      ? file.type : "audio/mp4";
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(c.geminiModel)}:generateContent`,
+      { method: "POST",
+        headers: { "Content-Type": "application/json",
+          "x-goog-api-key": c.geminiKey },
+        body: JSON.stringify({
+          contents: [{ parts: [
+            { text: "Transcribe this audio exactly as spoken. Write it in the spoken language's own script (Bengali speech in Bengali script, Hindi in Devanagari, Urdu in Urdu script, English in English). Do not translate. Output only the transcript, nothing else. If there is no speech, output nothing." },
+            { inlineData: { mimeType: mime, data: btoa(bin) } },
+          ] }],
+          generationConfig: { temperature: 0 },
+        }) });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => ({}));
+    const text = (data.candidates?.[0]?.content?.parts || [])
+      .map((x) => x.text || "").join("").trim()
+      .replace(/^```[a-z]*\n?|```$/g, "").trim();
+    if (!text || looksRomanBengali(text)) return null;
+    return { text, language: scriptLanguage(text) };
+  } catch { return null; }
+}
+
 async function handleTranscribe(request, env, c) {
   const user = await authenticate(request, env, c);
   if (!user) return fail(401, "Your login has expired. Please log in again and try.");
-  if (!c.groqKey) return fail(500,
+  if (!c.groqKey && !c.geminiKey) return fail(500,
     "Voice analysis is not connected yet. Add GROQ_API_KEY in the Worker Settings > Variables and Secrets, then deploy again.");
   let form;
   try { form = await request.formData(); }
@@ -684,6 +729,10 @@ async function handleTranscribe(request, env, c) {
   const file = form.get("file");
   if (!file || typeof file === "string" || file.size === 0)
     return fail(400, "No voice recording was sent.");
+  const gem = await geminiTranscribe(c, file);
+  if (gem) return json(200, gem);
+  if (!c.groqKey) return fail(502,
+    "Voice analysis is unavailable right now. Please try again.");
   const ordered = await orderByCooldown(env, c.whisperModels);
   // One transcription attempt. First pass: forceLang=null and no
   // prompt, so language detection is unbiased. A retry passes the
@@ -839,7 +888,8 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 9,
+          whisperModels: c.whisperModels, voiceTranscribe: 10,
+          geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           keyConfigured: !!c.groqKey,
           memory: env.COREX_MEMORY ? "unlimited (Cloudflare KV)" : "KV binding missing",
           tokenCap: "none in backend (model limit applies)",
