@@ -793,7 +793,7 @@ async function geminiTranscribe(env, c, file) {
     const audioData = btoa(bin);
     const makeBody = (withThinkingOff) => JSON.stringify({
       contents: [{ parts: [
-        { text: "Transcribe exactly as spoken, in the spoken language's own script (Bengali in Bengali script). No translation. Output only the transcript." },
+        { text: "Transcribe in the spoken language. Output only the transcript." },
         { inlineData: { mimeType: mime, data: audioData } },
       ] }],
       generationConfig: { temperature: 0, maxOutputTokens: 1024,
@@ -1075,7 +1075,7 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 14,
+          whisperModels: c.whisperModels, voiceTranscribe: 15,
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
           geminiModels: c.geminiModels,
           geminiDiscoveredModels: geminiDiscovered,
