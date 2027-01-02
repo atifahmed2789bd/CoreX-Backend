@@ -42,21 +42,14 @@ const WHISPER_FALLBACK_ENABLED = false;
 const whisperFallbackEnabled = (env) =>
   String(env.WHISPER_FALLBACK_ENABLED ?? WHISPER_FALLBACK_ENABLED)
     .toLowerCase() === "true";
-// Gemini voice models, best first. A model name can 404 for a
-// given key/project (not enabled there), so transcribe tries the
-// next one on 404 instead of giving up to Whisper immediately.
-const GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite",
-  "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash"];
-let geminiWorkingModel = null; // in-isolate cache of last model that worked
-let geminiDiscovered = null; // in-isolate cache of models list for this key
+// Gemini voice: ONLY gemini-3.8-flash (user-directed 2027-01-02).
+// It is the one proven to transcribe for this key; no discovery,
+// no Lite, no other Flash/Pro models in the voice path.
+const GEMINI_VOICE_MODEL = "gemini-3.8-flash";
 let geminiLastError = null; // last Gemini error, for /api/health diagnosis
 let lastTranscribe = null;
-const geminiConfigLevel = {}; // model -> config variant that worked (0 full,1 no-thinking,2 minimal)
-const geminiBadUntil = {}; // model -> cooldown expiry after 400/404 // {provider, model, ms, at} for /api/health
+let geminiConfigLevel = 0; // config variant that worked (0 full,1 no-thinking,2 minimal)
 const dedupe = (a) => [...new Set(a.filter(Boolean).map((x) => String(x).trim()).filter(Boolean))];
-function geminiChain(env) {
-  return dedupe([env.GEMINI_MODEL, ...GEMINI_MODELS]);
-}
 function textChain(env) {
   if (env.GROQ_MODELS) return dedupe(String(env.GROQ_MODELS).split(","));
   return dedupe([env.GROQ_MODEL, ...TEXT_MODELS]);
@@ -80,8 +73,7 @@ function cfg(env) {
   return {
     groqKey: (env.GROQ_API_KEY || "").trim(),
     geminiKey: (env.GEMINI_API_KEY || "").trim(),
-    geminiModels: geminiChain(env),
-    geminiModel: geminiChain(env)[0],
+    geminiModel: GEMINI_VOICE_MODEL,
     model: models[0], models,
     visionModel: visionModels[0], visionModels,
     whisperModel: whisperModels[0], whisperModels,
@@ -698,87 +690,19 @@ async function correctBengali(env, c, text, altText) {
 }
 
 
-// Gemini voice transcription (v10, chain v11, discovery v12): user approved
-// using Gemini's free tier for voice. When GEMINI_API_KEY is set,
-// Gemini hears the audio first (strong Bengali), best model first;
-// a 404 (model not available for this key/project) tries the next
-// Gemini model, while 429/auth stops the chain. Any other failure,
-// empty output, or a romanized-Bengali result falls back to the
-// Whisper chain below. No Bengali correction pass on Gemini output
-// — it is already clean, and skipping it saves free quota.
+// Gemini voice transcription: ONLY gemini-3.8-flash
+// (user-directed). Short prompt, thinking off, fast. Whisper
+// fallback lightly disabled; failure gives a clear error.
 function scriptLanguage(text) {
   for (const [code, info] of Object.entries(LANG_SCRIPTS))
     if (info.re.test(text)) return code;
   return "en";
-}
-// Discover which models this key can actually use. Static names
-// 404'd for the user's project, so ask the API: GET /v1beta/models
-// with the key header, keep generateContent models, rank flash
-// (stable, newest) first. Cached in isolate + KV (1 day).
-function rankGemini(name) {
-  const n = name.toLowerCase();
-  if (/embedding|imagen|veo|tts|aqa|learnlm/.test(n)) return -1;
-  if (n.includes("lite")) return -1; // user-directed: no Lite models at all
-  const ver = parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
-  let score = ver * 10;
-  // Flash first, then pro. Lite excluded above.
-  if (n.includes("flash")) score += 100;
-  else if (n.includes("pro")) score += 60;
-  else return -1;
-  if (/preview|exp|thinking/.test(n)) score -= 30;
-  return score;
 }
 async function fetchWithTimeout(url, opts, ms) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), ms);
   try { return await fetch(url, { ...opts, signal: ctl.signal }); }
   finally { clearTimeout(timer); }
-}
-async function discoverGeminiModels(env, c) {
-  if (geminiDiscovered) return geminiDiscovered;
-  try {
-    const cached = env.COREX_MEMORY &&
-      await env.COREX_MEMORY.get("gemini:models:v3", "json");
-    if (Array.isArray(cached) && cached.length) {
-      geminiDiscovered = cached; return cached;
-    }
-  } catch {}
-  try {
-    const res = await fetchWithTimeout(
-      "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
-      { headers: { "x-goog-api-key": c.geminiKey } }, 8000);
-    if (!res.ok) {
-      const t = await res.text().catch(() => "");
-      geminiLastError = { stage: "list", status: res.status,
-        message: t.slice(0, 300), at: new Date().toISOString() };
-      return null;
-    }
-    const data = await res.json().catch(() => ({}));
-    const names = (data.models || [])
-      .filter((m) => (m.supportedGenerationMethods || [])
-        .includes("generateContent"))
-      .map((m) => String(m.name || "").replace(/^models\//, ""))
-      .filter((n) => rankGemini(n) >= 0)
-      .sort((a, b) => rankGemini(b) - rankGemini(a));
-    if (!names.length) {
-      geminiLastError = { stage: "list", status: 200,
-        message: "No generateContent flash/pro models for this key",
-        at: new Date().toISOString() };
-      return null;
-    }
-    geminiDiscovered = dedupe(names).slice(0, 8);
-    try {
-      if (env.COREX_MEMORY) await env.COREX_MEMORY.put(
-        "gemini:models:v3", JSON.stringify(geminiDiscovered),
-        { expirationTtl: 86400 });
-    } catch {}
-    return geminiDiscovered;
-  } catch (e) {
-    geminiLastError = { stage: "list", status: 0,
-      message: String(e && e.message || e).slice(0, 300),
-      at: new Date().toISOString() };
-    return null;
-  }
 }
 async function noteGeminiError(env, stage, status, message) {
   geminiLastError = { stage, status,
@@ -805,29 +729,16 @@ async function geminiTranscribe(env, c, file) {
         { text: "Transcribe in the spoken language. Output only the transcript." },
         { inlineData: { mimeType: mime, data: audioData } },
       ] }],
-      // level 0: full; 1: no thinkingConfig (Flash-Lite 400s on it);
+      // level 0: full; 1: no thinkingConfig;
       // 2: minimal, no generationConfig at all.
       ...(level >= 2 ? {} : { generationConfig: { temperature: 0,
         maxOutputTokens: 1024,
         ...(level === 0 ? { thinkingConfig: { thinkingBudget: 0 } } : {}) } }),
     });
-    const discovered = await discoverGeminiModels(env, c);
-    let chain = dedupe([...(discovered || []), ...c.geminiModels])
-      .filter((m) => rankGemini(m) >= 0)
-      .sort((a, b) => rankGemini(b) - rankGemini(a));
-    // Known-working model first, cooled-down bad models last.
-    chain.sort((a, b) =>
-      ((geminiBadUntil[a] || 0) > Date.now() ? 1 : 0) -
-      ((geminiBadUntil[b] || 0) > Date.now() ? 1 : 0));
-    if (geminiWorkingModel && chain.includes(geminiWorkingModel))
-      chain = [geminiWorkingModel, ...chain.filter((m) => m !== geminiWorkingModel)];
-    // Up to 6 models; 400/404/empty are model-specific, keep going
-    // until a working model (e.g. 3.8 Flash) is reached. Stop only
-    // on 429/auth or when the overall ~55s budget runs out.
-    const deadline = Date.now() + 55000;
-    for (const model of chain.slice(0, 6)) {
-      if (Date.now() > deadline - 3000) break;
-      let level = geminiConfigLevel[model] ?? 0;
+    const model = GEMINI_VOICE_MODEL;
+    const deadline = Date.now() + 30000;
+    {
+      let level = geminiConfigLevel;
       let res = null;
       for (;;) {
         try {
@@ -849,16 +760,11 @@ async function geminiTranscribe(env, c, file) {
         }
         break;
       }
-      if (!res) continue; // timeout/network: try next if budget left
+      if (!res) return null; // timeout/network
       if (!res.ok) {
         const t = await res.text().catch(() => "");
         await noteGeminiError(env, "generate:" + model, res.status, t);
-        if (res.status === 400 || res.status === 404) {
-          geminiBadUntil[model] = Date.now() + 600000;
-          if (geminiWorkingModel === model) geminiWorkingModel = null;
-          continue;
-        }
-        return null; // 429/auth/5xx: stop chain
+        return null; // 429/limit/auth/404: clear error to app
       }
       const data = await res.json().catch(() => ({}));
       const cand = data.candidates?.[0];
@@ -872,18 +778,13 @@ async function geminiTranscribe(env, c, file) {
         await noteGeminiError(env, "generate:" + model, 200,
           (text ? "romanized Bengali output" : "empty output") +
           " finishReason=" + reason);
-        continue;
+        return null;
       }
-      geminiWorkingModel = model;
-      geminiConfigLevel[model] = level;
-      delete geminiBadUntil[model];
+      geminiConfigLevel = level;
       geminiLastError = null;
       try {
-        if (env.COREX_MEMORY) {
-          await env.COREX_MEMORY.put("gemini:workingModel", model,
-            { expirationTtl: 604800 });
+        if (env.COREX_MEMORY)
           await env.COREX_MEMORY.delete("gemini:lastError");
-        }
       } catch {}
       return { text, language: scriptLanguage(text), provider: "gemini", model };
     }
@@ -1090,12 +991,10 @@ export default {
           `&middot; Tokens: no backend cap</p></body></html>`,
           { headers: { "Content-Type": "text/html; charset=utf-8", ...CORS } });
       if ((url.pathname === "/api/health" || url.pathname === "/healthz")) {
-        let kvErr = geminiLastError, kvWork = geminiWorkingModel,
-          kvLast = lastTranscribe;
+        let kvErr = geminiLastError, kvLast = lastTranscribe;
         try {
           if (env.COREX_MEMORY) {
             if (!kvErr) kvErr = await env.COREX_MEMORY.get("gemini:lastError", "json");
-            if (!kvWork) kvWork = await env.COREX_MEMORY.get("gemini:workingModel");
             if (!kvLast) kvLast = await env.COREX_MEMORY.get("voice:lastTranscribe", "json");
           }
         } catch {}
@@ -1103,12 +1002,9 @@ export default {
           platform: "cloudflare-workers", aiProvider: "groq", model: c.model,
           models: c.models, visionModel: c.visionModel,
           visionModels: c.visionModels, whisperModel: c.whisperModel,
-          whisperModels: c.whisperModels, voiceTranscribe: 18,
+          whisperModels: c.whisperModels, voiceTranscribe: 19,
           whisperFallback: whisperFallbackEnabled(env),
           geminiConfigured: !!c.geminiKey, geminiModel: c.geminiModel,
-          geminiModels: c.geminiModels,
-          geminiDiscoveredModels: geminiDiscovered,
-          geminiWorkingModel: kvWork || null,
           geminiLastError: kvErr || null,
           lastTranscribe: kvLast || null,
           keyConfigured: !!c.groqKey,
